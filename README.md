@@ -8,6 +8,7 @@ Default zones can be found in [missedby.cfg](/configs/missedby.cfg).
 
 - GOKZ
 - SM 1.11+
+- (Optional) MySQL Database
 
 ## Usage / Commands
 
@@ -16,3 +17,21 @@ Default zones can be found in [missedby.cfg](/configs/missedby.cfg).
 `sm_miss_export` - Export saved zone.
 
 `sm_miss_import` - Import a zone.
+
+## Database
+
+`addons/sourcemod/configs/databases.cfg`
+
+Example database setup for sqlite:
+
+```json
+"Databases"
+{
+...
+    "missedby" 
+    {
+          "driver"      "sqlite"
+          "database"    "missedby-sqlite"
+    }
+}
+```
