@@ -1,9 +1,5 @@
 #include <sourcemod>
-#include <sdkhooks>
 #include <sdktools>
-#include <cstrike>
-#include <regex>
-#include <topmenus>
 #include <clientprefs>
 #include <gokz/core>
 #include <movement>
@@ -16,7 +12,7 @@ public Plugin myinfo =
     name        = "FKZ Miss Helper",
     author      = "jvnipers",
     description = "Create and manage zones that display how much you missed a jump by.",
-    version     = "1.0.4",
+    version     = "1.0.5",
     url         = "https://github.com/FemboyKZ/sm-missedby"
 };
 
@@ -44,6 +40,8 @@ public Plugin myinfo =
 #define WS_CROSS_SIZE        8.0     // half-width
 #define WS_CROSS_LIFE        0.97    // just under the 1s timer interval
 
+#define MAX_TICK_SPEED       7000.0    // above sv_maxvelocity's per-axis 3500; faster = teleport
+
 // ===== Zone store =====
 
 int       g_iZoneId[MAX_ZONES];
@@ -56,7 +54,6 @@ bool      g_bZoneHasP2[MAX_ZONES];
 bool      g_bZoneThreshDown[MAX_ZONES];
 bool      g_bZoneIsDefault[MAX_ZONES];
 int       g_iZoneOwner[MAX_ZONES];    // -1 = default
-char      g_sZoneOwnerSteamId[MAX_ZONES][STEAMID_LEN];
 int       g_iZoneCount;
 
 // ===== Cookies =====
@@ -67,7 +64,7 @@ ArrayList g_hDisabledZones[MAXPLAYERS + 1];
 
 // ===== Per-client state =====
 bool      g_bEnable[MAXPLAYERS + 1];
-bool      g_bOldDuck[MAXPLAYERS + 1];
+bool      g_bStartAirborne[MAXPLAYERS + 1];
 float     g_fStartOrigin[MAXPLAYERS + 1][3];
 float     g_fEndOrigin[MAXPLAYERS + 1][3];
 
@@ -96,6 +93,7 @@ enum DatabaseType
 Database     g_hDB;
 bool         g_bDbReady;
 DatabaseType g_eDbType;
+char         g_sIgnore[10];
 
 int          g_iBeamModel;
 
@@ -111,6 +109,12 @@ public void OnPluginStart()
     AddCommandListener(CmdSayListener, "say_team");
 
     g_hCookieEnable = RegClientCookie("missedby_enable", "Jump Missedby Helper enabled state", CookieAccess_Private);
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (IsClientInGame(i))
+            OnClientPutInServer(i);
+    }
 
     DB_Connect();
 }
@@ -154,11 +158,24 @@ public void OnClientPutInServer(int client)
     }
     delete g_hDisabledZones[client];
     g_hDisabledZones[client] = new ArrayList();
-    g_bWsInProgress[client]  = false;
     g_bAwaitingName[client]  = false;
     g_iPlaceMode[client]     = PLACE_MODE_SNAP_GRID;
     g_bWsThreshDown[client]  = true;
     g_hWsCrossTimer[client]  = null;
+    WsReset(client);
+}
+
+void WsReset(int client)
+{
+    delete g_hWsCrossTimer[client];
+    g_bWsInProgress[client] = false;
+    g_fWsThreshZ[client]    = 0.0;
+    for (int i = 0; i < 2; i++)
+    {
+        g_fWsP0[client][i] = 0.0;
+        g_fWsP1[client][i] = 0.0;
+        g_fWsP2[client][i] = 0.0;
+    }
     for (int i = 0; i < 4; i++)
         g_bWsPosSet[client][i] = false;
 }
@@ -194,10 +211,12 @@ void DB_Connect()
     {
         g_eDbType = DatabaseType_MySQL;
         SQL_SetCharset(g_hDB, "utf8mb4");
+        strcopy(g_sIgnore, sizeof(g_sIgnore), "IGNORE");
     }
     else
     {
         g_eDbType = DatabaseType_SQLite;
+        strcopy(g_sIgnore, sizeof(g_sIgnore), "OR IGNORE");
     }
 
     g_bDbReady = true;
@@ -257,6 +276,8 @@ public void DB_OnCreateTable(Database db, DBResultSet rs, const char[] error, an
         return;
     }
     DB_ImportDefaults();
+    // OnMapStart's load may predate the import.
+    DB_LoadDefaults();
 }
 
 void DB_ImportDefaults()
@@ -265,20 +286,18 @@ void DB_ImportDefaults()
     BuildPath(Path_SM, path, sizeof(path), DEFAULTS_PATH);
 
     if (!FileExists(path))
-    {
-        if (IsServerProcessing())
-            DB_LoadDefaults();
         return;
-    }
 
     KeyValues kv = new KeyValues("MissedByDefaults");
     if (!kv.ImportFromFile(path))
     {
         delete kv;
-        if (IsServerProcessing())
-            DB_LoadDefaults();
         return;
     }
+
+    // The cfg is the source of truth.
+    Transaction txn = new Transaction();
+    txn.AddQuery("DELETE FROM Zones WHERE is_default = 1");
 
     if (kv.GotoFirstSubKey())
     {
@@ -311,28 +330,14 @@ void DB_ImportDefaults()
                     int   tdn = kv.GetNum("thresh_down", 1);
 
                     char  query[512];
-                    if (g_eDbType == DatabaseType_MySQL)
-                    {
-                        FormatEx(query, sizeof(query),
-                                 "INSERT IGNORE INTO Zones \
-							    (map, name, steam_id, point0_x, point0_y, point1_x, point1_y, \
-							     point2_x, point2_y, threshold_z, has_p2, thresh_down, is_default) \
-							 VALUES ('%s', '%s', '', %f, %f, %f, %f, %f, %f, %f, %d, %d, 1)",
-                                 escapedMap, escapedName,
-                                 p0x, p0y, p1x, p1y, p2x, p2y, tz, hp2, tdn);
-                    }
-                    else
-                    {
-                        FormatEx(query, sizeof(query),
-                                 "INSERT OR IGNORE INTO Zones \
-							    (map, name, steam_id, point0_x, point0_y, point1_x, point1_y, \
-							     point2_x, point2_y, threshold_z, has_p2, thresh_down, is_default) \
-							 VALUES ('%s', '%s', '', %f, %f, %f, %f, %f, %f, %f, %d, %d, 1)",
-                                 escapedMap, escapedName,
-                                 p0x, p0y, p1x, p1y, p2x, p2y, tz, hp2, tdn);
-                    }
-
-                    g_hDB.Query(DB_OnImportRow, query);
+                    FormatEx(query, sizeof(query),
+                             "INSERT %s INTO Zones \
+						    (map, name, steam_id, point0_x, point0_y, point1_x, point1_y, \
+						     point2_x, point2_y, threshold_z, has_p2, thresh_down, is_default) \
+						 VALUES ('%s', '%s', '', %f, %f, %f, %f, %f, %f, %f, %d, %d, 1)",
+                             g_sIgnore, escapedMap, escapedName,
+                             p0x, p0y, p1x, p1y, p2x, p2y, tz, hp2, tdn);
+                    txn.AddQuery(query);
                 }
                 while (kv.GotoNextKey());
 
@@ -344,25 +349,43 @@ void DB_ImportDefaults()
 
     delete kv;
 
-    if (IsServerProcessing())
-        DB_LoadDefaults();
+    g_hDB.Execute(txn, _, DB_OnImportDefaultsFailed);
 }
 
-public void DB_OnImportRow(Database db, DBResultSet rs, const char[] error, any data)
+public void DB_OnImportDefaultsFailed(Database db, any data, int numQueries, const char[] error, int failIndex, any[] queryData)
 {
-    if (rs == null)
-        LogError("DB_ImportDefaults row failed: %s", error);
+    LogError("DB_ImportDefaults failed at query %d: %s", failIndex, error);
+}
+
+// Display name, so workshop updates keep zones.
+void GetMapKey(char[] buffer, int maxlen)
+{
+    char fullMap[PLATFORM_MAX_PATH];
+    GetCurrentMap(fullMap, sizeof(fullMap));
+    if (!GetMapDisplayName(fullMap, buffer, maxlen))
+        strcopy(buffer, maxlen, fullMap);
 }
 
 void DB_LoadDefaults()
 {
-    char mapName[PLATFORM_MAX_PATH];
-    GetCurrentMap(mapName, sizeof(mapName));
+    char mapName[PLATFORM_MAX_PATH], fullMap[PLATFORM_MAX_PATH];
+    GetMapKey(mapName, sizeof(mapName));
+    GetCurrentMap(fullMap, sizeof(fullMap));
 
     char escapedMap[PLATFORM_MAX_PATH * 2 + 1];
     g_hDB.Escape(mapName, escapedMap, sizeof(escapedMap));
 
-    char query[512];
+    char query[1024];
+    // Migrate rows keyed by the full workshop path.
+    if (!StrEqual(mapName, fullMap))
+    {
+        char escapedFull[PLATFORM_MAX_PATH * 2 + 1];
+        g_hDB.Escape(fullMap, escapedFull, sizeof(escapedFull));
+        FormatEx(query, sizeof(query), "UPDATE %s Zones SET map = '%s' WHERE map = '%s'",
+                 g_sIgnore, escapedMap, escapedFull);
+        g_hDB.Query(DB_OnMigrateMapKey, query);
+    }
+
     FormatEx(query, sizeof(query),
              "SELECT id, name, point0_x, point0_y, point1_x, point1_y, \
 		        point2_x, point2_y, threshold_z, has_p2, thresh_down, is_default \
@@ -370,6 +393,12 @@ void DB_LoadDefaults()
              escapedMap);
 
     g_hDB.Query(DB_OnLoadDefaults, query);
+}
+
+public void DB_OnMigrateMapKey(Database db, DBResultSet rs, const char[] error, any data)
+{
+    if (rs == null)
+        LogError("Map key migration failed: %s", error);
 }
 
 public void DB_OnLoadDefaults(Database db, DBResultSet rs, const char[] error, any data)
@@ -387,18 +416,17 @@ public void DB_OnLoadDefaults(Database db, DBResultSet rs, const char[] error, a
         int i        = g_iZoneCount;
         g_iZoneId[i] = rs.FetchInt(0);
         rs.FetchString(1, g_sZoneName[i], MAX_NAME_LEN);
-        g_fZoneP0[i][0]           = rs.FetchFloat(2);
-        g_fZoneP0[i][1]           = rs.FetchFloat(3);
-        g_fZoneP1[i][0]           = rs.FetchFloat(4);
-        g_fZoneP1[i][1]           = rs.FetchFloat(5);
-        g_fZoneP2[i][0]           = rs.FetchFloat(6);
-        g_fZoneP2[i][1]           = rs.FetchFloat(7);
-        g_fZoneThreshZ[i]         = rs.FetchFloat(8);
-        g_bZoneHasP2[i]           = rs.FetchInt(9) != 0;
-        g_bZoneThreshDown[i]      = rs.FetchInt(10) != 0;
-        g_bZoneIsDefault[i]       = true;
-        g_iZoneOwner[i]           = -1;
-        g_sZoneOwnerSteamId[i][0] = '\0';
+        g_fZoneP0[i][0]      = rs.FetchFloat(2);
+        g_fZoneP0[i][1]      = rs.FetchFloat(3);
+        g_fZoneP1[i][0]      = rs.FetchFloat(4);
+        g_fZoneP1[i][1]      = rs.FetchFloat(5);
+        g_fZoneP2[i][0]      = rs.FetchFloat(6);
+        g_fZoneP2[i][1]      = rs.FetchFloat(7);
+        g_fZoneThreshZ[i]    = rs.FetchFloat(8);
+        g_bZoneHasP2[i]      = rs.FetchInt(9) != 0;
+        g_bZoneThreshDown[i] = rs.FetchInt(10) != 0;
+        g_bZoneIsDefault[i]  = true;
+        g_iZoneOwner[i]      = -1;
         g_iZoneCount++;
     }
 
@@ -416,7 +444,7 @@ void DB_LoadPlayerZones(int client)
         return;
 
     char mapName[PLATFORM_MAX_PATH];
-    GetCurrentMap(mapName, sizeof(mapName));
+    GetMapKey(mapName, sizeof(mapName));
 
     char escapedMap[PLATFORM_MAX_PATH * 2 + 1];
     char escapedSteam[STEAMID_LEN * 2 + 1];
@@ -447,9 +475,6 @@ public void DB_OnLoadPlayerZones(Database db, DBResultSet rs, const char[] error
 
     RemoveClientZones(client);
 
-    char steamId[STEAMID_LEN];
-    GetClientAuthId(client, AuthId_Steam2, steamId, sizeof(steamId));
-
     while (rs.FetchRow() && g_iZoneCount < MAX_ZONES)
     {
         int i        = g_iZoneCount;
@@ -466,18 +491,30 @@ public void DB_OnLoadPlayerZones(Database db, DBResultSet rs, const char[] error
         g_bZoneThreshDown[i] = rs.FetchInt(10) != 0;
         g_bZoneIsDefault[i]  = rs.FetchInt(11) != 0;
         g_iZoneOwner[i]      = client;
-        strcopy(g_sZoneOwnerSteamId[i], STEAMID_LEN, steamId);
         g_iZoneCount++;
     }
 }
 
-void DB_SaveZone(int client, const char[] name)
+// Portable upsert that keeps the row id.
+bool DB_SaveZone(int client, const char[] name, const float p0[2], const float p1[2], const float p2[2],
+                 float threshZ, bool hasP2, bool threshDown, SQLTxnSuccess onSuccess)
 {
-    char mapName[PLATFORM_MAX_PATH];
-    GetCurrentMap(mapName, sizeof(mapName));
+    if (!g_bDbReady)
+    {
+        GOKZ_PrintToChat(client, true, "{darkred}Database unavailable.");
+        return false;
+    }
 
+    // Empty steam_id is the defaults' namespace.
     char steamId[STEAMID_LEN];
-    GetClientAuthId(client, AuthId_Steam2, steamId, sizeof(steamId));
+    if (!GetClientAuthId(client, AuthId_Steam2, steamId, sizeof(steamId)))
+    {
+        GOKZ_PrintToChat(client, true, "{darkred}Steam ID not verified yet. Try again shortly.");
+        return false;
+    }
+
+    char mapName[PLATFORM_MAX_PATH];
+    GetMapKey(mapName, sizeof(mapName));
 
     char escapedMap[PLATFORM_MAX_PATH * 2 + 1];
     char escapedName[MAX_NAME_LEN * 2 + 1];
@@ -486,69 +523,65 @@ void DB_SaveZone(int client, const char[] name)
     g_hDB.Escape(name, escapedName, sizeof(escapedName));
     g_hDB.Escape(steamId, escapedSteam, sizeof(escapedSteam));
 
-    int  hasP2    = g_bWsPosSet[client][2] ? 1 : 0;
-    int  threshDn = g_bWsThreshDown[client] ? 1 : 0;
-    char query[1024];
-    if (g_eDbType == DatabaseType_MySQL)
-    {
-        FormatEx(query, sizeof(query),
-                 "INSERT INTO Zones (map, steam_id, name, point0_x, point0_y, point1_x, point1_y, \
-			                    point2_x, point2_y, threshold_z, has_p2, thresh_down) \
-			 VALUES ('%s', '%s', '%s', %f, %f, %f, %f, %f, %f, %f, %d, %d) \
-			 ON DUPLICATE KEY UPDATE \
-			    point0_x=VALUES(point0_x), point0_y=VALUES(point0_y), \
-			    point1_x=VALUES(point1_x), point1_y=VALUES(point1_y), \
-			    point2_x=VALUES(point2_x), point2_y=VALUES(point2_y), \
-			    threshold_z=VALUES(threshold_z), has_p2=VALUES(has_p2), \
-			    thresh_down=VALUES(thresh_down)",
-                 escapedMap, escapedSteam, escapedName,
-                 g_fWsP0[client][0], g_fWsP0[client][1],
-                 g_fWsP1[client][0], g_fWsP1[client][1],
-                 g_fWsP2[client][0], g_fWsP2[client][1],
-                 g_fWsThreshZ[client], hasP2, threshDn);
-    }
-    else
-    {
-        FormatEx(query, sizeof(query),
-                 "INSERT OR REPLACE INTO Zones \
-			    (map, steam_id, name, point0_x, point0_y, point1_x, point1_y, \
-			     point2_x, point2_y, threshold_z, has_p2, thresh_down) \
-			 VALUES ('%s', '%s', '%s', %f, %f, %f, %f, %f, %f, %f, %d, %d)",
-                 escapedMap, escapedSteam, escapedName,
-                 g_fWsP0[client][0], g_fWsP0[client][1],
-                 g_fWsP1[client][0], g_fWsP1[client][1],
-                 g_fWsP2[client][0], g_fWsP2[client][1],
-                 g_fWsThreshZ[client], hasP2, threshDn);
-    }
+    int  hasP2Num    = hasP2 ? 1 : 0;
+    int  threshDnNum = threshDown ? 1 : 0;
 
-    g_hDB.Query(DB_OnSaveZone, query, GetClientUserId(client));
+    char update[1024];
+    FormatEx(update, sizeof(update),
+             "UPDATE Zones SET point0_x = %f, point0_y = %f, point1_x = %f, point1_y = %f, \
+		        point2_x = %f, point2_y = %f, threshold_z = %f, has_p2 = %d, thresh_down = %d \
+		 WHERE map = '%s' AND steam_id = '%s' AND name = '%s'",
+             p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], threshZ, hasP2Num, threshDnNum,
+             escapedMap, escapedSteam, escapedName);
+
+    char insert[1024];
+    FormatEx(insert, sizeof(insert),
+             "INSERT %s INTO Zones (map, steam_id, name, point0_x, point0_y, point1_x, point1_y, \
+		                          point2_x, point2_y, threshold_z, has_p2, thresh_down) \
+		 VALUES ('%s', '%s', '%s', %f, %f, %f, %f, %f, %f, %f, %d, %d)",
+             g_sIgnore,
+             escapedMap, escapedSteam, escapedName,
+             p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], threshZ, hasP2Num, threshDnNum);
+
+    Transaction txn = new Transaction();
+    txn.AddQuery(update);
+    txn.AddQuery(insert);
+    g_hDB.Execute(txn, onSuccess, DB_OnSaveZoneFailed, GetClientUserId(client));
+    return true;
 }
 
-public void DB_OnSaveZone(Database db, DBResultSet rs, const char[] error, any userid)
+public void DB_OnSaveWorkspace(Database db, any userid, int numQueries, DBResultSet[] results, any[] queryData)
 {
     int client = GetClientOfUserId(userid);
-
-    if (rs == null)
-    {
-        LogError("DB_SaveZone failed: %s", error);
-        if (client != 0)
-            GOKZ_PrintToChat(client, true, "{darkred}Save failed. Check server log.");
+    if (client == 0)
         return;
-    }
 
+    WsReset(client);
+    GOKZ_PrintToChat(client, true, "{default}Zone saved.");
+    DB_LoadPlayerZones(client);
+}
+
+public void DB_OnSaveImport(Database db, any userid, int numQueries, DBResultSet[] results, any[] queryData)
+{
+    int client = GetClientOfUserId(userid);
+    if (client == 0)
+        return;
+
+    GOKZ_PrintToChat(client, true, "{default}Zone saved.");
+    DB_LoadPlayerZones(client);
+}
+
+public void DB_OnSaveZoneFailed(Database db, any userid, int numQueries, const char[] error, int failIndex, any[] queryData)
+{
+    LogError("DB_SaveZone failed: %s", error);
+    int client = GetClientOfUserId(userid);
     if (client != 0)
-    {
-        GOKZ_PrintToChat(client, true, "{default}Zone saved.");
-        delete g_hWsCrossTimer[client];
-        for (int i = 0; i < 4; i++)
-            g_bWsPosSet[client][i] = false;
-        DB_LoadPlayerZones(client);
-    }
+        GOKZ_PrintToChat(client, true, "{darkred}Save failed. Check server log.");
 }
 
 void DB_DeleteZone(int client, int zoneIdx)
 {
-    if (zoneIdx < 0 || zoneIdx >= g_iZoneCount)
+    if (!g_bDbReady || zoneIdx < 0 || zoneIdx >= g_iZoneCount)
         return;
 
     char query[128];
@@ -590,27 +623,38 @@ public Action CmdSayListener(int client, const char[] command, int argc)
     if (!g_bAwaitingName[client])
         return Plugin_Continue;
 
-    char text[MAX_NAME_LEN];
-    GetCmdArgString(text, sizeof(text));
+    char raw[256], text[MAX_NAME_LEN];
+    GetCmdArgString(raw, sizeof(raw));
+    StripQuotes(raw);
+    strcopy(text, sizeof(text), raw);
 
-    if (text[0] == '"')
+    if (StrEqual(text, "cancel", false))
     {
-        int len = strlen(text);
-        if (len >= 2 && text[len - 1] == '"')
-            text[len - 1] = '\0';
-        strcopy(text, sizeof(text), text[1]);
+        g_bAwaitingName[client] = false;
+        GOKZ_PrintToChat(client, true, "{default}Save cancelled.");
+        OpenSetupMenu(client);
+        return Plugin_Stop;
     }
 
-    if (text[0] == '\0')
+    if (!IsValidZoneName(text))
     {
-        GOKZ_PrintToChat(client, true, "{darkred}Name cannot be empty. Type a name:");
+        GOKZ_PrintToChat(client, true, "{darkred}Name cannot be empty or contain ; or \". Type a name:");
         return Plugin_Stop;
     }
 
     g_bAwaitingName[client] = false;
-    DB_SaveZone(client, text);
+    DB_SaveZone(client, text, g_fWsP0[client], g_fWsP1[client], g_fWsP2[client], g_fWsThreshZ[client],
+                g_bWsPosSet[client][2], g_bWsThreshDown[client], DB_OnSaveWorkspace);
 
     return Plugin_Stop;
+}
+
+// ';' and '"' break export strings.
+bool IsValidZoneName(const char[] name)
+{
+    return name[0] != '\0'
+        && FindCharInString(name, ';') == -1
+        && FindCharInString(name, '"') == -1;
 }
 
 // ===== Menus =====
@@ -678,8 +722,8 @@ void OpenZonesMenu(int client)
         if (!g_bZoneIsDefault[i])
             anyCustom = true;
         char label[MAX_NAME_LEN + 16];
-        char info[8];
-        FormatEx(info, sizeof(info), "z%d", i);
+        char info[16];
+        FormatEx(info, sizeof(info), "z%d", g_iZoneId[i]);
         FormatEx(label, sizeof(label), "%s%s  [%s]",
                  g_bZoneIsDefault[i] ? "[D] " : "",
                  g_sZoneName[i],
@@ -702,13 +746,13 @@ public int MenuHandler_Zones(Menu menu, MenuAction action, int client, int param
 {
     if (action == MenuAction_Select)
     {
-        char info[8];
+        char info[16];
         menu.GetItem(param2, info, sizeof(info));
 
         if (info[0] == 'z')
         {
-            int idx = StringToInt(info[1]);
-            if (idx >= 0 && idx < g_iZoneCount)
+            int idx = FindZoneById(StringToInt(info[1]));
+            if (idx != -1)
             {
                 bool nowOff = !IsZoneDisabled(client, idx);
                 SetZoneDisabled(client, idx, nowOff);
@@ -750,8 +794,8 @@ void OpenDeleteListMenu(int client)
         if (g_bZoneIsDefault[i] || g_iZoneOwner[i] != client)
             continue;
         any = true;
-        char info[8];
-        FormatEx(info, sizeof(info), "d%d", i);
+        char info[16];
+        FormatEx(info, sizeof(info), "d%d", g_iZoneId[i]);
         menu.AddItem(info, g_sZoneName[i]);
     }
     if (!any)
@@ -764,12 +808,12 @@ public int MenuHandler_DeleteList(Menu menu, MenuAction action, int client, int 
 {
     if (action == MenuAction_Select)
     {
-        char info[8];
+        char info[16];
         menu.GetItem(param2, info, sizeof(info));
         if (info[0] == 'd')
         {
-            int idx = StringToInt(info[1]);
-            if (idx >= 0 && idx < g_iZoneCount && !g_bZoneIsDefault[idx] && g_iZoneOwner[idx] == client)
+            int idx = FindZoneById(StringToInt(info[1]));
+            if (IsOwnCustomZone(client, idx))
             {
                 OpenDeleteConfirmMenu(client, idx);
                 return 0;
@@ -797,8 +841,8 @@ void OpenDeleteConfirmMenu(int client, int zoneIdx)
     menu.SetTitle(title);
     menu.ExitBackButton = true;
 
-    char info[8];
-    FormatEx(info, sizeof(info), "y%d", zoneIdx);
+    char info[16];
+    FormatEx(info, sizeof(info), "y%d", g_iZoneId[zoneIdx]);
     menu.AddItem(info, "Yes, delete");
     menu.AddItem("no", "No, cancel");
 
@@ -809,13 +853,13 @@ public int MenuHandler_DeleteConfirm(Menu menu, MenuAction action, int client, i
 {
     if (action == MenuAction_Select)
     {
-        char info[8];
+        char info[16];
         menu.GetItem(param2, info, sizeof(info));
 
         if (info[0] == 'y')
         {
-            int idx = StringToInt(info[1]);
-            if (idx >= 0 && idx < g_iZoneCount && !g_bZoneIsDefault[idx] && g_iZoneOwner[idx] == client)
+            int idx = FindZoneById(StringToInt(info[1]));
+            if (IsOwnCustomZone(client, idx))
                 DB_DeleteZone(client, idx);
         }
         else
@@ -906,8 +950,16 @@ public int MenuHandler_Setup(Menu menu, MenuAction action, int client, int param
         }
         else if (StrEqual(info, "saveas"))
         {
-            g_bAwaitingName[client] = true;
-            GOKZ_PrintToChat(client, true, "{default}Type zone name in chat:");
+            if (!g_bWsPosSet[client][0] || !g_bWsPosSet[client][1])
+            {
+                GOKZ_PrintToChat(client, true, "{darkred}Set Point 0 and Point 1 first.");
+                OpenSetupMenu(client);
+            }
+            else
+            {
+                g_bAwaitingName[client] = true;
+                GOKZ_PrintToChat(client, true, "{default}Type zone name in chat, or {purple}cancel{default}:");
+            }
         }
         else if (StrEqual(info, "p2clear"))
         {
@@ -1216,9 +1268,9 @@ void PlaceWorkspacePoint(int client, const char[] point)
 
         if (g_iPlaceMode[client] == PLACE_MODE_SNAP_GRID)
         {
+            // Not Z: crossing Z already subtracts GROUND_EPSILON.
             placePos[0] = RoundToNearest(placePos[0]) * 1.0;
             placePos[1] = RoundToNearest(placePos[1]) * 1.0;
-            placePos[2] = RoundToNearest(placePos[2]) * 1.0;
         }
         else if (g_iPlaceMode[client] == PLACE_MODE_SNAP)
         {
@@ -1299,7 +1351,11 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
                       float angles[3], int &weapon, int &subtype, int &cmdnum, int &tickcount,
                       int &seed, int mouse[2])
 {
-    if (IsPlayerAlive(client))
+    // Grounded starts are stairs/slopes.
+    g_bStartAirborne[client] = IsPlayerAlive(client)
+                            && GetEntityMoveType(client) == MOVETYPE_WALK
+                            && !(GetEntityFlags(client) & FL_ONGROUND);
+    if (g_bStartAirborne[client])
         GetClientAbsOrigin(client, g_fStartOrigin[client]);
     return Plugin_Continue;
 }
@@ -1308,14 +1364,16 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
                         const float angles[3], int weapon, int subtype, int cmdnum, int tickcount,
                         int seed, const int mouse[2])
 {
-    if (!IsPlayerAlive(client))
+    if (!g_bStartAirborne[client] || !IsPlayerAlive(client) || GetEntityMoveType(client) != MOVETYPE_WALK)
         return;
 
     GetClientAbsOrigin(client, g_fEndOrigin[client]);
-    g_bOldDuck[client] = Movement_GetDucking(client);
 
-    float startZ       = g_fStartOrigin[client][2];
-    float endZ         = g_fEndOrigin[client][2];
+    if (GetVectorDistance(g_fStartOrigin[client], g_fEndOrigin[client]) > MAX_TICK_SPEED * GetTickInterval())
+        return;
+
+    float startZ = g_fStartOrigin[client][2];
+    float endZ   = g_fEndOrigin[client][2];
 
     // Runner and their spectators, each against their own active zones.
     for (int viewer = 1; viewer <= MaxClients; viewer++)
@@ -1348,6 +1406,22 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
             DrawMissBeam(viewer, originStart, originEnd, distance);
         }
     }
+}
+
+// Menus store DB ids; slot indices shift while a menu is open.
+int FindZoneById(int id)
+{
+    for (int i = 0; i < g_iZoneCount; i++)
+    {
+        if (g_iZoneId[i] == id)
+            return i;
+    }
+    return -1;
+}
+
+bool IsOwnCustomZone(int client, int z)
+{
+    return z != -1 && !g_bZoneIsDefault[z] && g_iZoneOwner[z] == client;
 }
 
 bool IsZoneActiveFor(int viewer, int z)
@@ -1386,9 +1460,6 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
                      float &distance, float originStart[3], float originEnd[3])
 {
     float thresh = g_fZoneThreshZ[z];
-    if (thresh == 0.0)
-        return false;
-
     if (g_bZoneThreshDown[z])
     {
         if (endZ > thresh || startZ <= thresh)
@@ -1406,46 +1477,20 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
     else
         t = (startZ - thresh) / (startZ - endZ);
 
-    // Two opposite hull corners at the crossing plane; nearest corner-to-edge distance is the miss.
-    float cornerA[2], cornerB[2];
-    cornerA[0]  = g_fStartOrigin[client][0] + t * (g_fEndOrigin[client][0] - g_fStartOrigin[client][0]) - 16.0;
-    cornerA[1]  = g_fStartOrigin[client][1] + t * (g_fEndOrigin[client][1] - g_fStartOrigin[client][1]) + 16.0;
-    cornerB[0]  = cornerA[0] + 32.0;
-    cornerB[1]  = cornerA[1];
+    // All four hull corners at the crossing plane; nearest corner-to-edge distance is the miss.
+    float centerX = g_fStartOrigin[client][0] + t * (g_fEndOrigin[client][0] - g_fStartOrigin[client][0]);
+    float centerY = g_fStartOrigin[client][1] + t * (g_fEndOrigin[client][1] - g_fStartOrigin[client][1]);
 
-    float bestD = 999999.0;
-    float bestCorner[2], bestTarget[2], cp[2];
+    float bestD   = 999999.0;
+    float bestCorner[2], bestTarget[2], corner[2];
 
-    float dd = ClosestPointOnSegment2D(cornerA, g_fZoneP0[z], g_fZoneP1[z], cp);
-    if (dd < bestD)
+    for (int c = 0; c < 4; c++)
     {
-        bestD      = dd;
-        bestCorner = cornerA;
-        bestTarget = cp;
-    }
-    dd = ClosestPointOnSegment2D(cornerB, g_fZoneP0[z], g_fZoneP1[z], cp);
-    if (dd < bestD)
-    {
-        bestD      = dd;
-        bestCorner = cornerB;
-        bestTarget = cp;
-    }
-    if (g_bZoneHasP2[z])
-    {
-        dd = ClosestPointOnSegment2D(cornerA, g_fZoneP2[z], g_fZoneP1[z], cp);
-        if (dd < bestD)
-        {
-            bestD      = dd;
-            bestCorner = cornerA;
-            bestTarget = cp;
-        }
-        dd = ClosestPointOnSegment2D(cornerB, g_fZoneP2[z], g_fZoneP1[z], cp);
-        if (dd < bestD)
-        {
-            bestD      = dd;
-            bestCorner = cornerB;
-            bestTarget = cp;
-        }
+        corner[0] = centerX + ((c & 1) ? 16.0 : -16.0);
+        corner[1] = centerY + ((c & 2) ? 16.0 : -16.0);
+        ConsiderMiss(corner, g_fZoneP0[z], g_fZoneP1[z], bestD, bestCorner, bestTarget);
+        if (g_bZoneHasP2[z])
+            ConsiderMiss(corner, g_fZoneP2[z], g_fZoneP1[z], bestD, bestCorner, bestTarget);
     }
 
     if (bestD > 150.0)
@@ -1463,7 +1508,20 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
 
 // ===== Helpers =====
 
-float ClosestPointOnSegment2D(float p[2], float a[2], float b[2], float out[2])
+void ConsiderMiss(const float corner[2], const float a[2], const float b[2],
+                  float &bestD, float bestCorner[2], float bestTarget[2])
+{
+    float cp[2];
+    float d = ClosestPointOnSegment2D(corner, a, b, cp);
+    if (d < bestD)
+    {
+        bestD      = d;
+        bestCorner = corner;
+        bestTarget = cp;
+    }
+}
+
+float ClosestPointOnSegment2D(const float p[2], const float a[2], const float b[2], float out[2])
 {
     float dx     = b[0] - a[0];
     float dy     = b[1] - a[1];
@@ -1492,12 +1550,6 @@ float ClosestPointOnSegment2D(float p[2], float a[2], float b[2], float out[2])
     float rx = p[0] - out[0];
     float ry = p[1] - out[1];
     return SquareRoot(rx * rx + ry * ry);
-}
-
-float GetDistance2D(float p[2], float a[2], float b[2])
-{
-    float out[2];
-    return ClosestPointOnSegment2D(p, a, b, out);
 }
 
 void MeasureBeam(int client, float start[3], float end[3], float life, float width,
@@ -1654,8 +1706,8 @@ void WsCrossBeams(int client, float pos[3], float life, int r, int g, int b)
     a3[0] = pos[0] - WS_CROSS_SIZE;
     a3[1] = pos[1] + WS_CROSS_SIZE;
     a3[2] = pos[2];
-    MeasureBeam(client, a0, a1, WS_CROSS_LIFE, 0.2, r, g, b);
-    MeasureBeam(client, a2, a3, WS_CROSS_LIFE, 0.2, r, g, b);
+    MeasureBeam(client, a0, a1, life, 0.2, r, g, b);
+    MeasureBeam(client, a2, a3, life, 0.2, r, g, b);
 }
 
 // ===== Per-player zone management =====
@@ -1704,7 +1756,6 @@ void CopyZoneSlot(int src, int dst)
     g_bZoneThreshDown[dst] = g_bZoneThreshDown[src];
     g_bZoneIsDefault[dst]  = g_bZoneIsDefault[src];
     g_iZoneOwner[dst]      = g_iZoneOwner[src];
-    strcopy(g_sZoneOwnerSteamId[dst], STEAMID_LEN, g_sZoneOwnerSteamId[src]);
 }
 
 // ===== Export / Import =====
@@ -1740,7 +1791,7 @@ public Action CmdExportZone(int client, int args)
     }
 
     char mapName[PLATFORM_MAX_PATH];
-    GetCurrentMap(mapName, sizeof(mapName));
+    GetMapKey(mapName, sizeof(mapName));
 
     char exportStr[1024];
     FormatEx(exportStr, sizeof(exportStr),
@@ -1785,27 +1836,34 @@ public Action CmdImportZone(int client, int args)
         return Plugin_Handled;
     }
 
-    char mapName[PLATFORM_MAX_PATH];
-    GetCurrentMap(mapName, sizeof(mapName));
-    if (!StrEqual(parts[2], mapName, false))
+    // Old exports use the full workshop path.
+    char mapName[PLATFORM_MAX_PATH], fullMap[PLATFORM_MAX_PATH];
+    GetMapKey(mapName, sizeof(mapName));
+    GetCurrentMap(fullMap, sizeof(fullMap));
+    if (!StrEqual(parts[2], mapName, false) && !StrEqual(parts[2], fullMap, false))
     {
         GOKZ_PrintToChat(client, true, "{darkred}Zone is for map {purple}%s{darkred}, not current map.", parts[2]);
         return Plugin_Handled;
     }
 
-    g_fWsP0[client][0]      = StringToFloat(parts[4]);
-    g_fWsP0[client][1]      = StringToFloat(parts[5]);
-    g_fWsP1[client][0]      = StringToFloat(parts[6]);
-    g_fWsP1[client][1]      = StringToFloat(parts[7]);
-    g_fWsP2[client][0]      = StringToFloat(parts[8]);
-    g_fWsP2[client][1]      = StringToFloat(parts[9]);
-    g_fWsThreshZ[client]    = StringToFloat(parts[10]);
-    g_bWsPosSet[client][0]  = true;
-    g_bWsPosSet[client][1]  = true;
-    g_bWsPosSet[client][2]  = StringToInt(parts[11]) != 0;
-    g_bWsThreshDown[client] = StringToInt(parts[12]) != 0;
+    char name[MAX_NAME_LEN];
+    strcopy(name, sizeof(name), parts[3]);
+    if (!IsValidZoneName(name))
+    {
+        GOKZ_PrintToChat(client, true, "{darkred}Invalid zone name.");
+        return Plugin_Handled;
+    }
 
-    DB_SaveZone(client, parts[3]);
-    GOKZ_PrintToChat(client, true, "{default}Importing zone {purple}%s{default}...", parts[3]);
+    float p0[2], p1[2], p2[2];
+    p0[0] = StringToFloat(parts[4]);
+    p0[1] = StringToFloat(parts[5]);
+    p1[0] = StringToFloat(parts[6]);
+    p1[1] = StringToFloat(parts[7]);
+    p2[0] = StringToFloat(parts[8]);
+    p2[1] = StringToFloat(parts[9]);
+
+    if (DB_SaveZone(client, name, p0, p1, p2, StringToFloat(parts[10]),
+                    StringToInt(parts[11]) != 0, StringToInt(parts[12]) != 0, DB_OnSaveImport))
+        GOKZ_PrintToChat(client, true, "{default}Importing zone {purple}%s{default}...", name);
     return Plugin_Handled;
 }
