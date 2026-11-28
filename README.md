@@ -4,11 +4,10 @@ SM Plugin for displaying how many units a player missed a jump by.
 
 Default zones can be found in [missedby.cfg](/configs/missedby.cfg).
 
-## Depencies
+## Dependencies
 
-- MovementAPI
 - SM 1.12+
-- (Optional) MySQL Database
+- A `missedby` database entry (SQLite or MySQL). Without it no zones load, defaults included.
 
 ## Usage / Commands
 
@@ -24,7 +23,7 @@ Default zones can be found in [missedby.cfg](/configs/missedby.cfg).
 
 Example database setup for sqlite:
 
-```json
+```text
 "Databases"
 {
 ...

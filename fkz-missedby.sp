@@ -43,8 +43,11 @@ public Plugin myinfo =
 
 #define HULL_HALF_WIDTH      16.0
 #define TELEPORT_SLACK       20.0    // in-air duck shifts origin 9u
+#define TICK_GAP_TOL         1.0     // origin shouldn't move between ticks
+#define MAX_MISS_DIST        150.0
 #define NAME_PROMPT_TIMEOUT  30.0
 #define MAX_COORD            16384.0
+#define MAX_MAP_KEY_LEN      96    // MySQL map column
 
 #define OBS_MODE_IN_EYE      4
 #define OBS_MODE_CHASE       5
@@ -66,8 +69,14 @@ int       g_iZoneCount;
 // ===== Cookies =====
 Handle    g_hCookieEnable;
 
+bool      g_bEnablePending[MAXPLAYERS + 1];    // toggled before cookies cached
+
 // Keyed by zone DB id to survive slot reindexing.
 ArrayList g_hDisabledZones[MAXPLAYERS + 1];
+// Results of superseded loads are dropped, so an in-flight load can't undo a toggle.
+int       g_iDisabledLoadSerial[MAXPLAYERS + 1];
+// Bumped per map, so a previous map's in-flight loads are dropped.
+int       g_iMapSerial;
 
 // ===== Per-client state =====
 bool      g_bEnable[MAXPLAYERS + 1];
@@ -88,7 +97,7 @@ bool      g_bWsInProgress[MAXPLAYERS + 1];
 // Save clears the workspace only if unedited since.
 int       g_iWsRevision[MAXPLAYERS + 1];
 int       g_iWsSavedRevision[MAXPLAYERS + 1];
-float     g_fAwaitNameUntil[MAXPLAYERS + 1];    // GetEngineTime deadline
+Handle    g_hNamePromptTimer[MAXPLAYERS + 1];    // non-null while awaiting a name
 int       g_iPlaceMode[MAXPLAYERS + 1];
 
 // 0=p0, 1=p1, 2=p2, 3=threshz
@@ -109,6 +118,7 @@ DatabaseType g_eDbType;
 char         g_sIgnore[10];
 
 int          g_iBeamModel;
+ConVar       g_cvChatPrefix;
 
 // ===== Lifecycle =====
 public void OnPluginStart()
@@ -134,9 +144,16 @@ public void OnPluginStart()
 
 public void OnClientCookiesCached(int client)
 {
+    if (g_bEnablePending[client])
+    {
+        g_bEnablePending[client] = false;
+        SetClientCookie(client, g_hCookieEnable, g_bEnable[client] ? "1" : "0");
+        return;
+    }
+
     char val[4];
     GetClientCookie(client, g_hCookieEnable, val, sizeof(val));
-    // Default on; cookie only stores an explicit "0".
+    // Empty = never set = on.
     g_bEnable[client] = !StrEqual(val, "0");
 }
 
@@ -144,13 +161,7 @@ public void OnMapStart()
 {
     g_iBeamModel = PrecacheModel("materials/sprites/laserbeam.vmt", true);
     g_iZoneCount = 0;
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        g_hWsCrossTimer[i] = null;
-        g_bWsInProgress[i] = false;
-        for (int j = 0; j < 4; j++)
-            g_bWsPosSet[i][j] = false;
-    }
+    g_iMapSerial++;
 
     if (g_bDbReady)
         DB_LoadDefaults();
@@ -159,21 +170,13 @@ public void OnMapStart()
 public void OnClientPutInServer(int client)
 {
     if (AreClientCookiesCached(client))
-    {
-        char val[4];
-        GetClientCookie(client, g_hCookieEnable, val, sizeof(val));
-        // Default on; cookie only stores an explicit "0".
-        g_bEnable[client] = !StrEqual(val, "0");
-    }
+        OnClientCookiesCached(client);
     else
-    {
         g_bEnable[client] = true;
-    }
     delete g_hDisabledZones[client];
-    g_hDisabledZones[client]  = new ArrayList();
-    g_fAwaitNameUntil[client] = 0.0;
-    g_iPlaceMode[client]      = PLACE_MODE_SNAP_GRID;
-    g_hWsCrossTimer[client]   = null;
+    g_hDisabledZones[client] = new ArrayList();
+    delete g_hNamePromptTimer[client];
+    g_iPlaceMode[client] = PLACE_MODE_SNAP_GRID;
     WsReset(client);
 }
 
@@ -203,7 +206,9 @@ public void OnClientPostAdminCheck(int client)
 public void OnClientDisconnect(int client)
 {
     delete g_hWsCrossTimer[client];
+    delete g_hNamePromptTimer[client];
     delete g_hDisabledZones[client];
+    g_bEnablePending[client] = false;
     RemoveClientZones(client);
 }
 
@@ -292,17 +297,51 @@ public void DB_OnCreateTable(Database db, DBResultSet rs, const char[] error, an
     }
     // Older tables used a case/accent-insensitive collation.
     if (g_eDbType == DatabaseType_MySQL)
-        g_hDB.Query(DB_OnAlterName,
-                    "ALTER TABLE Zones MODIFY name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL");
+        g_hDB.Query(DB_OnCheckNameCollation,
+                    "SELECT COLLATION_NAME FROM information_schema.COLUMNS \
+				 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'Zones' AND COLUMN_NAME = 'name'");
+
+    g_hDB.Query(DB_OnCreateDisabledTable, g_eDbType == DatabaseType_MySQL
+                                              ? "CREATE TABLE IF NOT EXISTS DisabledZones ( \
+		    steam_id VARCHAR(32) CHARACTER SET ascii NOT NULL, \
+		    zone_id  INT NOT NULL, \
+		    PRIMARY KEY (steam_id, zone_id))"
+                                              : "CREATE TABLE IF NOT EXISTS DisabledZones ( \
+		    steam_id TEXT    NOT NULL, \
+		    zone_id  INTEGER NOT NULL, \
+		    PRIMARY KEY (steam_id, zone_id))");
+
     DB_ImportDefaults();
     // OnMapStart's load may predate the import.
     DB_LoadDefaults();
+}
+
+public void DB_OnCheckNameCollation(Database db, DBResultSet rs, const char[] error, any data)
+{
+    if (rs == null)
+    {
+        LogError("Zone name collation check failed: %s", error);
+        return;
+    }
+
+    char collation[64];
+    if (rs.FetchRow())
+        rs.FetchString(0, collation, sizeof(collation));
+    if (!StrEqual(collation, "utf8mb4_bin"))
+        g_hDB.Query(DB_OnAlterName,
+                    "ALTER TABLE Zones MODIFY name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL");
 }
 
 public void DB_OnAlterName(Database db, DBResultSet rs, const char[] error, any data)
 {
     if (rs == null)
         LogError("Zone name collation update failed: %s", error);
+}
+
+public void DB_OnCreateDisabledTable(Database db, DBResultSet rs, const char[] error, any data)
+{
+    if (rs == null)
+        LogError("DisabledZones table creation failed: %s", error);
 }
 
 void DB_ImportDefaults()
@@ -329,14 +368,20 @@ void DB_ImportDefaults()
         {
             char mapName[PLATFORM_MAX_PATH];
             kv.GetSectionName(mapName, sizeof(mapName));
+            if (!IsValidMapKey(mapName))
+            {
+                LogError("Skipping defaults for %s: map name too long.", mapName);
+                continue;
+            }
 
             char escapedMap[PLATFORM_MAX_PATH * 2 + 1];
             g_hDB.Escape(mapName, escapedMap, sizeof(escapedMap));
 
-            char deleteQuery[PLATFORM_MAX_PATH * 2 + 64];
-            FormatEx(deleteQuery, sizeof(deleteQuery),
-                     "DELETE FROM Zones WHERE is_default = 1 AND map = '%s'", escapedMap);
-            txn.AddQuery(deleteQuery);
+            // Mark, upsert (unmarks), sweep: ids stay stable so disabled lists survive.
+            char query[1024];
+            FormatEx(query, sizeof(query),
+                     "UPDATE Zones SET is_default = 2 WHERE is_default = 1 AND map = '%s'", escapedMap);
+            txn.AddQuery(query);
 
             if (kv.GotoFirstSubKey())
             {
@@ -363,7 +408,14 @@ void DB_ImportDefaults()
                     int   hp2 = kv.GetNum("has_p2", 1);
                     int   tdn = kv.GetNum("thresh_down", 1);
 
-                    char  query[512];
+                    FormatEx(query, sizeof(query),
+                             "UPDATE Zones SET point0_x = %f, point0_y = %f, point1_x = %f, point1_y = %f, \
+						        point2_x = %f, point2_y = %f, threshold_z = %f, has_p2 = %d, thresh_down = %d, \
+						        is_default = 1 \
+						 WHERE map = '%s' AND steam_id = '' AND name = '%s'",
+                             p0x, p0y, p1x, p1y, p2x, p2y, tz, hp2, tdn, escapedMap, escapedName);
+                    txn.AddQuery(query);
+
                     FormatEx(query, sizeof(query),
                              "INSERT %s INTO Zones \
 						    (map, name, steam_id, point0_x, point0_y, point1_x, point1_y, \
@@ -377,6 +429,15 @@ void DB_ImportDefaults()
 
                 kv.GoBack();
             }
+
+            FormatEx(query, sizeof(query),
+                     "DELETE FROM DisabledZones WHERE zone_id IN \
+				  (SELECT id FROM Zones WHERE is_default = 2 AND map = '%s')",
+                     escapedMap);
+            txn.AddQuery(query);
+            FormatEx(query, sizeof(query),
+                     "DELETE FROM Zones WHERE is_default = 2 AND map = '%s'", escapedMap);
+            txn.AddQuery(query);
         }
         while (kv.GotoNextKey());
     }
@@ -410,14 +471,24 @@ void DB_LoadDefaults()
     g_hDB.Escape(mapName, escapedMap, sizeof(escapedMap));
 
     char query[1024];
-    // Migrate rows keyed by the full workshop path.
-    if (!StrEqual(mapName, fullMap))
+    // Migrate rows keyed by the full workshop path. Rows the IGNORE skipped duplicate a
+    // display-name row, which is the one in use, so they're dropped.
+    if (!StrEqual(mapName, fullMap) && IsValidMapKey(mapName))
     {
         char escapedFull[PLATFORM_MAX_PATH * 2 + 1];
         g_hDB.Escape(fullMap, escapedFull, sizeof(escapedFull));
+
+        Transaction txn = new Transaction();
         FormatEx(query, sizeof(query), "UPDATE %s Zones SET map = '%s' WHERE map = '%s'",
                  g_sIgnore, escapedMap, escapedFull);
-        g_hDB.Query(DB_OnMigrateMapKey, query);
+        txn.AddQuery(query);
+        FormatEx(query, sizeof(query),
+                 "DELETE FROM DisabledZones WHERE zone_id IN (SELECT id FROM Zones WHERE map = '%s')",
+                 escapedFull);
+        txn.AddQuery(query);
+        FormatEx(query, sizeof(query), "DELETE FROM Zones WHERE map = '%s'", escapedFull);
+        txn.AddQuery(query);
+        g_hDB.Execute(txn, _, DB_OnMigrateMapKeyFailed);
     }
 
     FormatEx(query, sizeof(query),
@@ -426,22 +497,23 @@ void DB_LoadDefaults()
 		 FROM Zones WHERE map = '%s' AND is_default = 1 ORDER BY name ASC",
              escapedMap);
 
-    g_hDB.Query(DB_OnLoadDefaults, query);
+    g_hDB.Query(DB_OnLoadDefaults, query, g_iMapSerial);
 }
 
-public void DB_OnMigrateMapKey(Database db, DBResultSet rs, const char[] error, any data)
+public void DB_OnMigrateMapKeyFailed(Database db, any data, int numQueries, const char[] error, int failIndex, any[] queryData)
 {
-    if (rs == null)
-        LogError("Map key migration failed: %s", error);
+    LogError("Map key migration failed at query %d: %s", failIndex, error);
 }
 
-public void DB_OnLoadDefaults(Database db, DBResultSet rs, const char[] error, any data)
+public void DB_OnLoadDefaults(Database db, DBResultSet rs, const char[] error, any mapSerial)
 {
     if (rs == null)
     {
         LogError("DB_LoadDefaults failed: %s", error);
         return;
     }
+    if (mapSerial != g_iMapSerial)
+        return;
 
     RemoveDefaultZones();
 
@@ -491,21 +563,96 @@ void DB_LoadPlayerZones(int client)
 		        point2_x, point2_y, threshold_z, has_p2, thresh_down, is_default \
 		 FROM Zones WHERE map = '%s' AND steam_id = '%s' ORDER BY name ASC LIMIT %d",
              escapedMap, escapedSteam, MAX_ZONES_PER_PLAYER);
+    DataPack pack = new DataPack();
+    pack.WriteCell(GetClientUserId(client));
+    pack.WriteCell(g_iMapSerial);
+    g_hDB.Query(DB_OnLoadPlayerZones, query, pack);
 
-    g_hDB.Query(DB_OnLoadPlayerZones, query, GetClientUserId(client));
+    DB_LoadDisabledZones(client, escapedSteam, escapedMap);
 }
 
-public void DB_OnLoadPlayerZones(Database db, DBResultSet rs, const char[] error, any userid)
+void DB_LoadDisabledZones(int client, const char[] escapedSteam, const char[] escapedMap)
 {
-    int client = GetClientOfUserId(view_as<int>(userid));
-    if (client == 0)
+    char query[512];
+    FormatEx(query, sizeof(query),
+             "SELECT d.zone_id FROM DisabledZones d JOIN Zones z ON z.id = d.zone_id \
+		 WHERE d.steam_id = '%s' AND z.map = '%s'",
+             escapedSteam, escapedMap);
+
+    DataPack pack = new DataPack();
+    pack.WriteCell(GetClientUserId(client));
+    pack.WriteCell(g_iMapSerial);
+    pack.WriteCell(++g_iDisabledLoadSerial[client]);
+    g_hDB.Query(DB_OnLoadDisabledZones, query, pack);
+}
+
+public void DB_OnLoadDisabledZones(Database db, DBResultSet rs, const char[] error, DataPack pack)
+{
+    pack.Reset();
+    int client     = GetClientOfUserId(pack.ReadCell());
+    int mapSerial  = pack.ReadCell();
+    int loadSerial = pack.ReadCell();
+    delete pack;
+
+    if (rs == null)
+    {
+        LogError("DB_LoadDisabledZones failed: %s", error);
         return;
+    }
+    if (client == 0 || g_hDisabledZones[client] == null || mapSerial != g_iMapSerial
+        || loadSerial != g_iDisabledLoadSerial[client])
+        return;
+
+    g_hDisabledZones[client].Clear();
+    while (rs.FetchRow())
+        g_hDisabledZones[client].Push(rs.FetchInt(0));
+}
+
+void DB_SetZoneDisabled(int client, int zoneId, bool disabled)
+{
+    char steamId[STEAMID_LEN];
+    if (!g_bDbReady || !GetClientAuthId(client, AuthId_Steam2, steamId, sizeof(steamId)))
+        return;
+
+    char escapedSteam[STEAMID_LEN * 2 + 1];
+    g_hDB.Escape(steamId, escapedSteam, sizeof(escapedSteam));
+
+    char query[256];
+    if (disabled)
+        FormatEx(query, sizeof(query), "INSERT %s INTO DisabledZones (steam_id, zone_id) VALUES ('%s', %d)",
+                 g_sIgnore, escapedSteam, zoneId);
+    else
+        FormatEx(query, sizeof(query), "DELETE FROM DisabledZones WHERE steam_id = '%s' AND zone_id = %d",
+                 escapedSteam, zoneId);
+    g_hDB.Query(DB_OnSetZoneDisabled, query);
+
+    // Supersedes in-flight loads; queued after the write, so it reads it back.
+    char mapName[PLATFORM_MAX_PATH], escapedMap[PLATFORM_MAX_PATH * 2 + 1];
+    GetMapKey(mapName, sizeof(mapName));
+    g_hDB.Escape(mapName, escapedMap, sizeof(escapedMap));
+    DB_LoadDisabledZones(client, escapedSteam, escapedMap);
+}
+
+public void DB_OnSetZoneDisabled(Database db, DBResultSet rs, const char[] error, any data)
+{
+    if (rs == null)
+        LogError("DB_SetZoneDisabled failed: %s", error);
+}
+
+public void DB_OnLoadPlayerZones(Database db, DBResultSet rs, const char[] error, DataPack pack)
+{
+    pack.Reset();
+    int client    = GetClientOfUserId(pack.ReadCell());
+    int mapSerial = pack.ReadCell();
+    delete pack;
 
     if (rs == null)
     {
         LogError("DB_LoadPlayerZones failed: %s", error);
         return;
     }
+    if (client == 0 || mapSerial != g_iMapSerial)
+        return;
 
     RemoveClientZones(client);
 
@@ -572,6 +719,11 @@ bool DB_SaveZone(int client, const char[] name, const float p0[2], const float p
 
     char mapName[PLATFORM_MAX_PATH];
     GetMapKey(mapName, sizeof(mapName));
+    if (!IsValidMapKey(mapName))
+    {
+        PrintToChatPrefixed(client, "{darkred}Map name too long to save zones.");
+        return false;
+    }
 
     char escapedMap[PLATFORM_MAX_PATH * 2 + 1];
     char escapedName[MAX_NAME_LEN * 2 + 1];
@@ -642,29 +794,31 @@ void DB_DeleteZone(int client, int zoneIdx)
     if (!g_bDbReady || zoneIdx < 0 || zoneIdx >= g_iZoneCount)
         return;
 
-    char query[128];
+    char        query[128];
+    Transaction txn = new Transaction();
+    FormatEx(query, sizeof(query), "DELETE FROM DisabledZones WHERE zone_id = %d", g_iZoneId[zoneIdx]);
+    txn.AddQuery(query);
     FormatEx(query, sizeof(query), "DELETE FROM Zones WHERE id = %d", g_iZoneId[zoneIdx]);
-
-    g_hDB.Query(DB_OnDeleteZone, query, GetClientUserId(client));
+    txn.AddQuery(query);
+    g_hDB.Execute(txn, DB_OnDeleteZone, DB_OnDeleteZoneFailed, GetClientUserId(client));
 }
 
-public void DB_OnDeleteZone(Database db, DBResultSet rs, const char[] error, any userid)
+public void DB_OnDeleteZone(Database db, any userid, int numQueries, DBResultSet[] results, any[] queryData)
 {
     int client = GetClientOfUserId(userid);
-
-    if (rs == null)
-    {
-        LogError("DB_DeleteZone failed: %s", error);
-        if (client != 0)
-            PrintToChatPrefixed(client, "{darkred}Delete failed. Check server log.");
+    if (client == 0)
         return;
-    }
 
+    PrintToChatPrefixed(client, "{default}Zone deleted.");
+    DB_LoadPlayerZones(client);
+}
+
+public void DB_OnDeleteZoneFailed(Database db, any userid, int numQueries, const char[] error, int failIndex, any[] queryData)
+{
+    LogError("DB_DeleteZone failed: %s", error);
+    int client = GetClientOfUserId(userid);
     if (client != 0)
-    {
-        PrintToChatPrefixed(client, "{default}Zone deleted.");
-        DB_LoadPlayerZones(client);
-    }
+        PrintToChatPrefixed(client, "{darkred}Delete failed. Check server log.");
 }
 
 // ===== Commands =====
@@ -678,7 +832,7 @@ public Action CmdMissedBy(int client, int args)
 
 public Action CmdSayListener(int client, const char[] command, int argc)
 {
-    if (GetEngineTime() >= g_fAwaitNameUntil[client])
+    if (g_hNamePromptTimer[client] == null)
         return Plugin_Continue;
 
     char raw[256], text[MAX_NAME_LEN];
@@ -693,7 +847,7 @@ public Action CmdSayListener(int client, const char[] command, int argc)
 
     if (StrEqual(text, "cancel", false))
     {
-        g_fAwaitNameUntil[client] = 0.0;
+        delete g_hNamePromptTimer[client];
         PrintToChatPrefixed(client, "{default}Save cancelled.");
         OpenSetupMenu(client);
         return Plugin_Stop;
@@ -705,12 +859,23 @@ public Action CmdSayListener(int client, const char[] command, int argc)
         return Plugin_Stop;
     }
 
-    g_fAwaitNameUntil[client]  = 0.0;
+    delete g_hNamePromptTimer[client];
     g_iWsSavedRevision[client] = g_iWsRevision[client];
     if (!DB_SaveZone(client, text, g_fWsP0[client], g_fWsP1[client], g_fWsP2[client], g_fWsThreshZ[client],
                      g_bWsPosSet[client][2], g_bWsThreshDown[client], DB_OnSaveWorkspace))
         OpenSetupMenu(client);
 
+    return Plugin_Stop;
+}
+
+public Action Timer_NamePrompt(Handle timer, int userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client == 0)
+        return Plugin_Stop;
+
+    g_hNamePromptTimer[client] = null;
+    PrintToChatPrefixed(client, "{darkred}Save timed out. Use {purple}Save as...{darkred} again.");
     return Plugin_Stop;
 }
 
@@ -725,6 +890,12 @@ void CopyZoneName(char[] dest, int maxlen, const char[] src)
     if (i >= 0 && IsCharMB(dest[i]) > len - i)
         dest[i] = '\0';
     TrimString(dest);
+}
+
+// INSERT IGNORE would silently truncate an over-long map key.
+bool IsValidMapKey(const char[] map)
+{
+    return g_eDbType != DatabaseType_MySQL || strlen(map) <= MAX_MAP_KEY_LEN;
 }
 
 // Also rejects NaN.
@@ -774,7 +945,10 @@ public int MenuHandler_Main(Menu menu, MenuAction action, int client, int param2
         if (StrEqual(info, "toggle"))
         {
             g_bEnable[client] = !g_bEnable[client];
-            SetClientCookie(client, g_hCookieEnable, g_bEnable[client] ? "1" : "0");
+            if (AreClientCookiesCached(client))
+                SetClientCookie(client, g_hCookieEnable, g_bEnable[client] ? "1" : "0");
+            else
+                g_bEnablePending[client] = true;
             PrintToChatPrefixed(client, g_bEnable[client] ? "{default}Jump Miss Helper: {green}ON"
                                                           : "{default}Jump Miss Helper: {darkred}OFF");
             OpenMainMenu(client);
@@ -845,6 +1019,7 @@ public int MenuHandler_Zones(Menu menu, MenuAction action, int client, int param
             {
                 bool nowOff = !IsZoneDisabled(client, idx);
                 SetZoneDisabled(client, idx, nowOff);
+                DB_SetZoneDisabled(client, g_iZoneId[idx], nowOff);
                 PrintToChatPrefixed(client, nowOff ? "{default}%s{purple}%s{default}: {darkred}OFF" : "{default}%s{purple}%s{default}: {green}ON",
                                     g_bZoneIsDefault[idx] ? "Default zone " : "Zone ", g_sZoneName[idx]);
                 if (!nowOff)
@@ -991,12 +1166,18 @@ void OpenSetupMenu(int client)
 
     char label[64];
 
-    FormatEx(label, sizeof(label), "Set Point 0  (%.1f, %.1f)",
-             g_fWsP0[client][0], g_fWsP0[client][1]);
+    if (g_bWsPosSet[client][0])
+        FormatEx(label, sizeof(label), "Set Point 0  (%.1f, %.1f)",
+                 g_fWsP0[client][0], g_fWsP0[client][1]);
+    else
+        strcopy(label, sizeof(label), "Set Point 0  (not set)");
     menu.AddItem("p0", label);
 
-    FormatEx(label, sizeof(label), "Set Point 1 / apex  (%.1f, %.1f)",
-             g_fWsP1[client][0], g_fWsP1[client][1]);
+    if (g_bWsPosSet[client][1])
+        FormatEx(label, sizeof(label), "Set Point 1 / apex  (%.1f, %.1f)",
+                 g_fWsP1[client][0], g_fWsP1[client][1]);
+    else
+        strcopy(label, sizeof(label), "Set Point 1 / apex  (not set)");
     menu.AddItem("p1", label);
 
     if (g_bWsPosSet[client][2])
@@ -1009,8 +1190,11 @@ void OpenSetupMenu(int client)
     if (g_bWsPosSet[client][2])
         menu.AddItem("p2clear", "  Clear Point 2");
 
-    FormatEx(label, sizeof(label), "Set Crossing Z  (%.5f%s)", g_fWsThreshZ[client],
-             g_bWsThreshManual[client] ? ", manual" : "");
+    if (g_bWsPosSet[client][3])
+        FormatEx(label, sizeof(label), "Set Crossing Z  (%.5f%s)", g_fWsThreshZ[client],
+                 g_bWsThreshManual[client] ? ", manual" : "");
+    else
+        strcopy(label, sizeof(label), "Set Crossing Z  (not set)");
     menu.AddItem("threshz", label);
 
     FormatEx(label, sizeof(label), "Direction: %s",
@@ -1050,9 +1234,16 @@ public int MenuHandler_Setup(Menu menu, MenuAction action, int client, int param
                 PrintToChatPrefixed(client, "{darkred}Set Point 0 and Point 1 first.");
                 OpenSetupMenu(client);
             }
+            else if (!g_bDbReady)
+            {
+                PrintToChatPrefixed(client, "{darkred}Database unavailable.");
+                OpenSetupMenu(client);
+            }
             else
             {
-                g_fAwaitNameUntil[client] = GetEngineTime() + NAME_PROMPT_TIMEOUT;
+                delete g_hNamePromptTimer[client];
+                g_hNamePromptTimer[client] = CreateTimer(NAME_PROMPT_TIMEOUT, Timer_NamePrompt,
+                                                         GetClientUserId(client));
                 PrintToChatPrefixed(client,
                                     "{default}Type zone name in chat within %.0fs, or {purple}cancel{default}:",
                                     NAME_PROMPT_TIMEOUT);
@@ -1454,10 +1645,17 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
                             && GetEntityMoveType(client) == MOVETYPE_WALK
                             && !(GetEntityFlags(client) & FL_ONGROUND);
     GetClientAbsOrigin(client, g_fStartOrigin[client]);
-    if (g_bStartAirborne[client])
-        g_fStartSpeed[client] = GetAbsSpeed(client);
-    else
+    if (!g_bStartAirborne[client])
+    {
         g_fAirStartZ[client] = g_fStartOrigin[client][2];
+    }
+    else
+    {
+        g_fStartSpeed[client] = GetAbsSpeed(client);
+        // Teleported between ticks: the air phase restarts here.
+        if (GetVectorDistance(g_fStartOrigin[client], g_fEndOrigin[client]) > TICK_GAP_TOL)
+            g_fAirStartZ[client] = g_fStartOrigin[client][2];
+    }
     return Plugin_Continue;
 }
 
@@ -1465,22 +1663,28 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
                         const float angles[3], int weapon, int subtype, int cmdnum, int tickcount,
                         int seed, const int mouse[2])
 {
+    GetClientAbsOrigin(client, g_fEndOrigin[client]);
     if (!g_bStartAirborne[client] || !IsPlayerAlive(client) || GetEntityMoveType(client) != MOVETYPE_WALK)
         return;
 
-    GetClientAbsOrigin(client, g_fEndOrigin[client]);
-
-    // Farther than velocity allows = teleport.
+    // Farther than velocity allows = teleported mid-tick.
     float baseVel[3];
     GetEntPropVector(client, Prop_Data, "m_vecBaseVelocity", baseVel);
     float endSpeed = GetAbsSpeed(client);
     float maxSpeed = g_fStartSpeed[client] > endSpeed ? g_fStartSpeed[client] : endSpeed;
     float maxDist  = (maxSpeed + GetVectorLength(baseVel)) * GetTickInterval() + TELEPORT_SLACK;
     if (GetVectorDistance(g_fStartOrigin[client], g_fEndOrigin[client]) > maxDist)
+    {
+        g_fAirStartZ[client] = g_fEndOrigin[client][2];
         return;
+    }
 
     float startZ = g_fStartOrigin[client][2];
     float endZ   = g_fEndOrigin[client][2];
+
+    // m_bDucking is mid-transition, still on the standing hull.
+    char  duckStr[16];
+    strcopy(duckStr, sizeof(duckStr), GetEntProp(client, Prop_Send, "m_bDucked") ? "ducked" : "standing");
 
     // Runner and their spectators, each against their own active zones.
     for (int viewer = 1; viewer <= MaxClients; viewer++)
@@ -1489,9 +1693,6 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
             continue;
         if (viewer != client && GetObserverTarget(viewer) != client)
             continue;
-
-        char duckStr[16];
-        strcopy(duckStr, sizeof(duckStr), Movement_GetDucking(client) ? "ducked" : "standing");
 
         for (int z = 0; z < g_iZoneCount; z++)
         {
@@ -1578,7 +1779,7 @@ void SetZoneDisabled(int client, int z, bool disabled)
     }
 }
 
-// True if the last tick crossed the threshold within 150u of the zone edge.
+// True if the last tick crossed the threshold within MAX_MISS_DIST of the zone edge.
 bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
                      float &distance, float originStart[3], float originEnd[3])
 {
@@ -1614,7 +1815,7 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
     if (g_bZoneHasP2[z])
         ConsiderSegment(center, g_fZoneP2[z], g_fZoneP1[z], bestD, bestHull, bestTarget);
 
-    if (bestD > 150.0)
+    if (bestD > MAX_MISS_DIST)
         return false;
 
     distance       = bestD;
@@ -1654,10 +1855,12 @@ void PrintToChatPrefixed(int client, const char[] format, any...)
     if (!IsClientInGame(client))
         return;
 
-    char   prefix[64], fmt[256], buffer[512];
-    ConVar cvPrefix = FindConVar("gokz_chat_prefix");
-    if (cvPrefix != null)
-        cvPrefix.GetString(prefix, sizeof(prefix));
+    char prefix[64], fmt[256], buffer[512];
+    // Lazy: gokz-core may load after this plugin.
+    if (g_cvChatPrefix == null)
+        g_cvChatPrefix = FindConVar("gokz_chat_prefix");
+    if (g_cvChatPrefix != null)
+        g_cvChatPrefix.GetString(prefix, sizeof(prefix));
     ReplaceChatTags(prefix, sizeof(prefix));
 
     strcopy(fmt, sizeof(fmt), format);
