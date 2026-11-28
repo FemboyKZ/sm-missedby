@@ -48,6 +48,7 @@ public Plugin myinfo =
 #define NAME_PROMPT_TIMEOUT  30.0
 #define MAX_COORD            16384.0
 #define MAX_MAP_KEY_LEN      96    // MySQL map column
+#define DB_RETRY_INTERVAL    30.0
 
 #define OBS_MODE_IN_EYE      4
 #define OBS_MODE_CHASE       5
@@ -65,6 +66,12 @@ bool      g_bZoneThreshDown[MAX_ZONES];
 bool      g_bZoneIsDefault[MAX_ZONES];
 int       g_iZoneOwner[MAX_ZONES];    // -1 = default
 int       g_iZoneCount;
+
+// OnPlayerRunCmdPost scratch, too big for the stack.
+int       g_iHitZone[MAX_ZONES];
+float     g_fHitDist[MAX_ZONES];
+float     g_fHitStart[MAX_ZONES][3];
+float     g_fHitEnd[MAX_ZONES][3];
 
 // ===== Cookies =====
 Handle    g_hCookieEnable;
@@ -216,20 +223,31 @@ public void OnClientDisconnect(int client)
 
 void DB_Connect()
 {
-    char error[255];
-    g_hDB = SQL_Connect("missedby", true, error, sizeof(error));
-    if (g_hDB == null)
+    // Retrying can't fix a missing config.
+    if (!SQL_CheckConfig("missedby"))
     {
-        LogError("DB connect failed: %s", error);
+        LogError("No \"missedby\" entry in databases.cfg; zones disabled.");
         return;
     }
+    Database.Connect(DB_OnConnect, "missedby");
+}
+
+public void DB_OnConnect(Database db, const char[] error, any data)
+{
+    if (db == null)
+    {
+        LogError("DB connect failed: %s. Retrying in %.0fs.", error, DB_RETRY_INTERVAL);
+        CreateTimer(DB_RETRY_INTERVAL, Timer_DBRetry);
+        return;
+    }
+    g_hDB = db;
 
     char driver[8];
-    SQL_ReadDriver(g_hDB, driver, sizeof(driver));
+    g_hDB.Driver.GetIdentifier(driver, sizeof(driver));
     if (StrEqual(driver, "mysql", false))
     {
         g_eDbType = DatabaseType_MySQL;
-        SQL_SetCharset(g_hDB, "utf8mb4");
+        g_hDB.SetCharset("utf8mb4");
         strcopy(g_sIgnore, sizeof(g_sIgnore), "IGNORE");
     }
     else
@@ -240,6 +258,12 @@ void DB_Connect()
 
     g_bDbReady = true;
     DB_CreateTable();
+}
+
+public Action Timer_DBRetry(Handle timer)
+{
+    DB_Connect();
+    return Plugin_Stop;
 }
 
 void DB_CreateTable()
@@ -1682,8 +1706,18 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
     float startZ = g_fStartOrigin[client][2];
     float endZ   = g_fEndOrigin[client][2];
 
+    // Once per runner, viewer-independent; most ticks cross nothing and stop here.
+    int   hits   = 0;
+    for (int z = 0; z < g_iZoneCount; z++)
+    {
+        if (ComputeZoneMiss(client, z, startZ, endZ, g_fHitDist[hits], g_fHitStart[hits], g_fHitEnd[hits]))
+            g_iHitZone[hits++] = z;
+    }
+    if (hits == 0)
+        return;
+
     // m_bDucking is mid-transition, still on the standing hull.
-    char  duckStr[16];
+    char duckStr[16];
     strcopy(duckStr, sizeof(duckStr), GetEntProp(client, Prop_Send, "m_bDucked") ? "ducked" : "standing");
 
     // Runner and their spectators, each against their own active zones.
@@ -1694,24 +1728,21 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
         if (viewer != client && GetObserverTarget(viewer) != client)
             continue;
 
-        for (int z = 0; z < g_iZoneCount; z++)
+        for (int i = 0; i < hits; i++)
         {
+            int z = g_iHitZone[i];
             if (!IsZoneActiveFor(viewer, z))
-                continue;
-
-            float distance, originStart[3], originEnd[3];
-            if (!ComputeZoneMiss(client, z, startZ, endZ, distance, originStart, originEnd))
                 continue;
 
             if (viewer == client)
                 PrintToChatPrefixed(viewer,
                                     "{purple}You{default} were {darkred}%.2f {default}away from {purple}%s{default}! (%s)",
-                                    distance, g_sZoneName[z], duckStr);
+                                    g_fHitDist[i], g_sZoneName[z], duckStr);
             else
                 PrintToChatPrefixed(viewer,
                                     "{purple}%N{default} was {darkred}%.2f {default}away from {purple}%s{default}! (%s)",
-                                    client, distance, g_sZoneName[z], duckStr);
-            DrawMissBeam(viewer, originStart, originEnd, distance);
+                                    client, g_fHitDist[i], g_sZoneName[z], duckStr);
+            DrawMissBeam(viewer, g_fHitStart[i], g_fHitEnd[i], g_fHitDist[i]);
         }
     }
 }
