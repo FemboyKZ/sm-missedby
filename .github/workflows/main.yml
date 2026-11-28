@@ -22,8 +22,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: "true"
 
       - name: Set environment variables
         run: |

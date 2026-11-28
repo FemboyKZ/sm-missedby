@@ -6,8 +6,8 @@ Default zones can be found in [missedby.cfg](/configs/missedby.cfg).
 
 ## Depencies
 
-- GOKZ
-- SM 1.11+
+- MovementAPI
+- SM 1.12+
 - (Optional) MySQL Database
 
 ## Usage / Commands
