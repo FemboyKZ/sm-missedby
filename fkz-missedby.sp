@@ -31,7 +31,7 @@ public Plugin myinfo =
 
 // Placement modes for the zone setup menu
 #define PLACE_MODE_SNAP_GRID 0    // crosshair hit rounded to the nearest whole hammer unit
-#define PLACE_MODE_SNAP      1    // find nearest surface edge in any direction, then snap to nearby wall
+#define PLACE_MODE_SNAP      1    // nearest surface edge, or its corner if close
 #define PLACE_MODE_PRECISE   2    // exact crosshair hit point
 #define PLACE_MODE_FEET      3    // player's current foot position (GetClientAbsOrigin)
 
@@ -40,7 +40,8 @@ public Plugin myinfo =
 #define EDGE_SEARCH_DIST     512.0    // max distance along surface to search for an edge
 #define EDGE_ITERATIONS      20       // binary search steps
 #define SNAP_DIRS            16       // radial sample count for nearest-edge search
-#define SNAP_WALL_DIST       8.0      // snap to wall if wall face is within this distance
+#define EDGE_SIDE_OFFSET     0.5
+#define CORNER_SNAP_DIST     32.0
 #define NORMAL_DOT_MIN       0.95     // cos ~18 deg - surface must match this closely
 
 // Workspace cross marker
@@ -958,6 +959,21 @@ public int MenuHandler_Setup(Menu menu, MenuAction action, int client, int param
 
 // ===== Crosshair placement =====
 
+// MASK_PLAYERSOLID so player clips count as surfaces.
+bool TracePlayerSolid(const float start[3], const float end[3], float hitPt[3], float norm[3])
+{
+    Handle h  = TR_TraceRayFilterEx(start, end, MASK_PLAYERSOLID, RayType_EndPoint,
+                                    TraceEntityFilterPlayers);
+    bool   ok = TR_DidHit(h) && !TR_StartSolid(h);
+    if (ok)
+    {
+        TR_GetEndPosition(hitPt, h);
+        TR_GetPlaneNormal(h, norm);
+    }
+    delete h;
+    return ok;
+}
+
 // Trace from client's crosshair into the world.
 // Returns true and fills hitPos/hitNorm on hit.
 bool GetCrosshairHit(int client, float hitPos[3], float hitNorm[3])
@@ -968,20 +984,11 @@ bool GetCrosshairHit(int client, float hitPos[3], float hitNorm[3])
     GetAngleVectors(eyeAng, aimDir, NULL_VECTOR, NULL_VECTOR);
 
     float endPos[3];
-    endPos[0]    = eyePos[0] + aimDir[0] * 8192.0;
-    endPos[1]    = eyePos[1] + aimDir[1] * 8192.0;
-    endPos[2]    = eyePos[2] + aimDir[2] * 8192.0;
+    endPos[0] = eyePos[0] + aimDir[0] * 8192.0;
+    endPos[1] = eyePos[1] + aimDir[1] * 8192.0;
+    endPos[2] = eyePos[2] + aimDir[2] * 8192.0;
 
-    Handle trace = TR_TraceRayFilterEx(eyePos, endPos, MASK_SOLID, RayType_EndPoint,
-                                       TraceEntityFilterPlayers);
-    bool   hit   = TR_DidHit(trace);
-    if (hit)
-    {
-        TR_GetEndPosition(hitPos, trace);
-        TR_GetPlaneNormal(trace, hitNorm);
-    }
-    delete trace;
-    return hit;
+    return TracePlayerSolid(eyePos, endPos, hitPos, hitNorm);
 }
 
 // Probe whether testPos lies on a surface whose normal matches refNorm.
@@ -989,25 +996,16 @@ bool GetCrosshairHit(int client, float hitPos[3], float hitNorm[3])
 bool ProbeOnSurface(const float testPos[3], const float normal[3], const float refNorm[3])
 {
     float start[3], end[3];
-    start[0]   = testPos[0] + normal[0] * EDGE_PROBE_DIST;
-    start[1]   = testPos[1] + normal[1] * EDGE_PROBE_DIST;
-    start[2]   = testPos[2] + normal[2] * EDGE_PROBE_DIST;
-    end[0]     = testPos[0] - normal[0] * EDGE_PROBE_DIST;
-    end[1]     = testPos[1] - normal[1] * EDGE_PROBE_DIST;
-    end[2]     = testPos[2] - normal[2] * EDGE_PROBE_DIST;
+    start[0] = testPos[0] + normal[0] * EDGE_PROBE_DIST;
+    start[1] = testPos[1] + normal[1] * EDGE_PROBE_DIST;
+    start[2] = testPos[2] + normal[2] * EDGE_PROBE_DIST;
+    end[0]   = testPos[0] - normal[0] * EDGE_PROBE_DIST;
+    end[1]   = testPos[1] - normal[1] * EDGE_PROBE_DIST;
+    end[2]   = testPos[2] - normal[2] * EDGE_PROBE_DIST;
 
-    Handle h   = TR_TraceRayFilterEx(start, end, MASK_SOLID, RayType_EndPoint,
-                                     TraceEntityFilterPlayers);
-    bool   hit = TR_DidHit(h);
-    if (hit)
-    {
-        float norm[3];
-        TR_GetPlaneNormal(h, norm);
-        delete h;
-        return GetVectorDotProduct(norm, refNorm) >= NORMAL_DOT_MIN;
-    }
-    delete h;
-    return false;
+    float hitPt[3], norm[3];
+    return TracePlayerSolid(start, end, hitPt, norm)
+        && GetVectorDotProduct(norm, refNorm) >= NORMAL_DOT_MIN;
 }
 
 // Build two orthogonal tangent vectors in the plane whose normal is `normal`.
@@ -1032,9 +1030,36 @@ void GetSurfaceTangents(const float normal[3], float tA[3], float tB[3])
     NormalizeVector(tB, tB);
 }
 
+// -1.0 if the surface continues past EDGE_SEARCH_DIST.
+float SurfaceExtent(const float start[3], const float normal[3], const float stepDir[3])
+{
+    float farPos[3];
+    farPos[0] = start[0] + stepDir[0] * EDGE_SEARCH_DIST;
+    farPos[1] = start[1] + stepDir[1] * EDGE_SEARCH_DIST;
+    farPos[2] = start[2] + stepDir[2] * EDGE_SEARCH_DIST;
+
+    if (ProbeOnSurface(farPos, normal, normal))
+        return -1.0;
+
+    float lo = 0.0, hi = EDGE_SEARCH_DIST;
+    for (int iter = 0; iter < EDGE_ITERATIONS; iter++)
+    {
+        float mid = (lo + hi) * 0.5;
+        float testPos[3];
+        testPos[0] = start[0] + stepDir[0] * mid;
+        testPos[1] = start[1] + stepDir[1] * mid;
+        testPos[2] = start[2] + stepDir[2] * mid;
+        if (ProbeOnSurface(testPos, normal, normal))
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 // Search radially in SNAP_DIRS directions along the surface from hitPos.
 // Returns true with result = the nearest edge found.
-bool FindNearestEdge(const float hitPos[3], const float normal[3], float result[3])
+bool FindNearestEdge(const float hitPos[3], const float normal[3], float result[3], float outDir[3])
 {
     float tA[3], tB[3];
     GetSurfaceTangents(normal, tA, tB);
@@ -1050,98 +1075,138 @@ bool FindNearestEdge(const float hitPos[3], const float normal[3], float result[
         stepDir[1] = Cosine(angle) * tA[1] + Sine(angle) * tB[1];
         stepDir[2] = Cosine(angle) * tA[2] + Sine(angle) * tB[2];
 
-        float farPos[3];
-        farPos[0] = hitPos[0] + stepDir[0] * EDGE_SEARCH_DIST;
-        farPos[1] = hitPos[1] + stepDir[1] * EDGE_SEARCH_DIST;
-        farPos[2] = hitPos[2] + stepDir[2] * EDGE_SEARCH_DIST;
-
-        if (ProbeOnSurface(farPos, normal, normal))
-            continue;
-
-        float lo = 0.0, hi = EDGE_SEARCH_DIST;
-        for (int iter = 0; iter < EDGE_ITERATIONS; iter++)
+        float dist = SurfaceExtent(hitPos, normal, stepDir);
+        if (dist >= 0.0 && dist < bestDist)
         {
-            float mid = (lo + hi) * 0.5;
-            float testPos[3];
-            testPos[0] = hitPos[0] + stepDir[0] * mid;
-            testPos[1] = hitPos[1] + stepDir[1] * mid;
-            testPos[2] = hitPos[2] + stepDir[2] * mid;
-            if (ProbeOnSurface(testPos, normal, normal))
-                lo = mid;
-            else
-                hi = mid;
-        }
-
-        if (lo < bestDist)
-        {
-            bestDist  = lo;
-            result[0] = hitPos[0] + stepDir[0] * lo;
-            result[1] = hitPos[1] + stepDir[1] * lo;
-            result[2] = hitPos[2] + stepDir[2] * lo;
-            found     = true;
+            bestDist = dist;
+            for (int i = 0; i < 3; i++)
+            {
+                result[i] = hitPos[i] + stepDir[i] * dist;
+                outDir[i] = stepDir[i];
+            }
+            found = true;
         }
     }
 
     return found;
 }
 
-// If a near-vertical wall face is within SNAP_WALL_DIST of pos, project pos onto it.
-void SnapToNearbyWall(float pos[3])
+// Plane of the face bounding the surface at edgePos: concave probe above the surface, then convex below it.
+bool FindBoundingPlane(const float edgePos[3], const float normal[3], const float dir[3],
+                       float faceNorm[3], float &faceDist)
 {
-    float bestDist = SNAP_WALL_DIST;
-    float bestNorm[3], bestHit[3];
-    bool  found = false;
-
-    for (int d = 0; d < 8; d++)
+    for (int pass = 0; pass < 2; pass++)
     {
-        float angle = float(d) * (6.283185 / 8.0);
-        float end[3];
-        end[0]   = pos[0] + Cosine(angle) * SNAP_WALL_DIST;
-        end[1]   = pos[1] + Sine(angle) * SNAP_WALL_DIST;
-        end[2]   = pos[2];
-
-        Handle h = TR_TraceRayFilterEx(pos, end, MASK_SOLID, RayType_EndPoint,
-                                       TraceEntityFilterPlayers);
-        if (!TR_DidHit(h))
+        float lift = (pass == 0) ? EDGE_SIDE_OFFSET : -EDGE_SIDE_OFFSET;
+        float inner[3], outer[3], hitPt[3];
+        for (int i = 0; i < 3; i++)
         {
-            delete h;
-            continue;
+            inner[i] = edgePos[i] + normal[i] * lift - dir[i];
+            outer[i] = edgePos[i] + normal[i] * lift + dir[i] * EDGE_PROBE_DIST;
         }
 
-        float norm[3];
-        TR_GetPlaneNormal(h, norm);
-        if (FloatAbs(norm[2]) > 0.5)
-        {
-            delete h;
+        bool hit = (pass == 0) ? TracePlayerSolid(inner, outer, hitPt, faceNorm)
+                               : TracePlayerSolid(outer, inner, hitPt, faceNorm);
+        if (!hit || FloatAbs(GetVectorDotProduct(faceNorm, normal)) >= NORMAL_DOT_MIN)
             continue;
-        }    // floor/ceiling, not a wall
 
-        float hitPt[3];
-        TR_GetEndPosition(hitPt, h);
-        delete h;
+        // Trace endpoints stop GROUND_EPSILON short of the plane.
+        faceDist = GetVectorDotProduct(hitPt, faceNorm) - GROUND_EPSILON;
 
-        float dist = GetVectorDistance(pos, hitPt);
-        if (dist < bestDist)
+        // Reject unrelated geometry near the edge.
+        if (FloatAbs(GetVectorDotProduct(edgePos, faceNorm) - faceDist) <= 1.0)
+            return true;
+    }
+    return false;
+}
+
+bool IntersectPlanes(const float n1[3], float d1, const float n2[3], float d2,
+                     const float n3[3], float d3, float result[3])
+{
+    float c23[3], c31[3], c12[3];
+    GetVectorCrossProduct(n2, n3, c23);
+    GetVectorCrossProduct(n3, n1, c31);
+    GetVectorCrossProduct(n1, n2, c12);
+
+    float denom = GetVectorDotProduct(n1, c23);
+    if (FloatAbs(denom) < 0.05)
+        return false;
+
+    for (int i = 0; i < 3; i++)
+        result[i] = (d1 * c23[i] + d2 * c31[i] + d3 * c12[i]) / denom;
+    return true;
+}
+
+// Intersects brush planes, so off-grid edges/corners are exact.
+bool SnapToEdgeOrCorner(const float hitPos[3], const float normal[3], float result[3])
+{
+    float edgePos[3], dir[3];
+    if (!FindNearestEdge(hitPos, normal, edgePos, dir))
+        return false;
+
+    float sideNorm[3], sideDist;
+    if (!FindBoundingPlane(edgePos, normal, dir, sideNorm, sideDist))
+    {
+        for (int i = 0; i < 3; i++)
+            result[i] = edgePos[i];
+        return true;
+    }
+
+    // Closest point on the edge line to hitPos.
+    float surfDist = GetVectorDotProduct(hitPos, normal);
+    float c        = GetVectorDotProduct(normal, sideNorm);
+    float t        = (GetVectorDotProduct(hitPos, sideNorm) - sideDist) / (1.0 - c * c);
+    for (int i = 0; i < 3; i++)
+        result[i] = hitPos[i] - (sideNorm[i] - c * normal[i]) * t;
+
+    float edgeDir[3];
+    GetVectorCrossProduct(normal, sideNorm, edgeDir);
+    NormalizeVector(edgeDir, edgeDir);
+
+    // Inset 1u so the walk doesn't graze the side face.
+    float inset[3];
+    for (int i = 0; i < 3; i++)
+        inset[i] = result[i] - dir[i];
+
+    float bestDist = CORNER_SNAP_DIST;
+    float best[3];
+    bool  found = false;
+
+    for (int s = 0; s < 2; s++)
+    {
+        float walkDir[3];
+        for (int i = 0; i < 3; i++)
+            walkDir[i] = (s == 0) ? edgeDir[i] : -edgeDir[i];
+
+        float len = SurfaceExtent(inset, normal, walkDir);
+        if (len < 0.0)
+            continue;
+
+        float endPos[3], corner[3];
+        for (int i = 0; i < 3; i++)
+            endPos[i] = inset[i] + walkDir[i] * len;
+
+        float endNorm[3], endDist;
+        if (!FindBoundingPlane(endPos, normal, walkDir, endNorm, endDist)
+            || !IntersectPlanes(normal, surfDist, sideNorm, sideDist, endNorm, endDist, corner))
+            continue;
+
+        float dist = GetVectorDistance(hitPos, corner);
+        if (dist <= bestDist)
         {
-            bestDist    = dist;
-            bestNorm[0] = norm[0];
-            bestNorm[1] = norm[1];
-            bestNorm[2] = norm[2];
-            bestHit[0]  = hitPt[0];
-            bestHit[1]  = hitPt[1];
-            bestHit[2]  = hitPt[2];
-            found       = true;
+            bestDist = dist;
+            for (int i = 0; i < 3; i++)
+                best[i] = corner[i];
+            found = true;
         }
     }
 
     if (found)
     {
-        // Project pos onto the wall plane: remove component along wall normal.
-        float d = GetVectorDotProduct(pos, bestNorm) - GetVectorDotProduct(bestHit, bestNorm);
-        pos[0] -= d * bestNorm[0];
-        pos[1] -= d * bestNorm[1];
-        pos[2] -= d * bestNorm[2];
+        for (int i = 0; i < 3; i++)
+            result[i] = best[i];
     }
+    return true;
 }
 
 // Resolve the final placement position for a workspace point, then apply it.
@@ -1175,19 +1240,11 @@ void PlaceWorkspacePoint(int client, const char[] point)
         }
         else if (g_iPlaceMode[client] == PLACE_MODE_SNAP)
         {
-            float edgePos[3];
-            if (FindNearestEdge(hitPos, hitNorm, edgePos))
-            {
-                placePos[0] = edgePos[0];
-                placePos[1] = edgePos[1];
-                placePos[2] = edgePos[2];
-            }
-            else
+            if (!SnapToEdgeOrCorner(hitPos, hitNorm, placePos))
             {
                 GOKZ_PrintToChat(client, true,
                                  "{darkred}No edge found within search range. Using raw crosshair point.");
             }
-            SnapToNearbyWall(placePos);
         }
     }
 
@@ -1377,7 +1434,7 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
     else
         t = (startZ - thresh) / (startZ - endZ);
 
-    // Two opposite hull corners at the crossing plane. 
+    // Two opposite hull corners at the crossing plane.
     // For each corner take the nearest point on the zone edge,
     // the smallest is the miss, and its corner + edge point become the beam endpoints
     // so the drawn line is the actual miss vector (length = distance, points at the edge).
@@ -1641,8 +1698,8 @@ void WsCrossBeams(int client, float pos[3], float life, int r, int g, int b)
 
 // ===== Per-player zone management =====
 
-// Disabled state is tracked per client by zone DB id, so slot reindexing here
-// needs no remap - the id travels with the slot via CopyZoneSlot.
+// Disabled state is tracked per client by zone DB id,
+// so slot reindexing here needs no remap - the id travels with the slot via CopyZoneSlot.
 void RemoveDefaultZones()
 {
     int write = 0;
