@@ -775,8 +775,8 @@ public int MenuHandler_Main(Menu menu, MenuAction action, int client, int param2
         {
             g_bEnable[client] = !g_bEnable[client];
             SetClientCookie(client, g_hCookieEnable, g_bEnable[client] ? "1" : "0");
-            PrintToChatPrefixed(client, "{default}Jump Miss Helper: %s",
-                                g_bEnable[client] ? "{green}ON" : "{darkred}OFF");
+            PrintToChatPrefixed(client, g_bEnable[client] ? "{default}Jump Miss Helper: {green}ON"
+                                                          : "{default}Jump Miss Helper: {darkred}OFF");
             OpenMainMenu(client);
         }
         else if (StrEqual(info, "zones"))
@@ -845,9 +845,8 @@ public int MenuHandler_Zones(Menu menu, MenuAction action, int client, int param
             {
                 bool nowOff = !IsZoneDisabled(client, idx);
                 SetZoneDisabled(client, idx, nowOff);
-                PrintToChatPrefixed(client, "{default}%s{purple}%s{default}: %s",
-                                    g_bZoneIsDefault[idx] ? "Default zone " : "Zone ",
-                                    g_sZoneName[idx], nowOff ? "{darkred}OFF" : "{green}ON");
+                PrintToChatPrefixed(client, nowOff ? "{default}%s{purple}%s{default}: {darkred}OFF" : "{default}%s{purple}%s{default}: {green}ON",
+                                    g_bZoneIsDefault[idx] ? "Default zone " : "Zone ", g_sZoneName[idx]);
                 if (!nowOff)
                     FlashZone(client, idx);
             }
@@ -1651,6 +1650,10 @@ void ReplaceChatTags(char[] buffer, int size)
 // Tags replaced before args, so names print as typed.
 void PrintToChatPrefixed(int client, const char[] format, any...)
 {
+    // DB callbacks can land while the client is reconnecting on map change.
+    if (!IsClientInGame(client))
+        return;
+
     char   prefix[64], fmt[256], buffer[512];
     ConVar cvPrefix = FindConVar("gokz_chat_prefix");
     if (cvPrefix != null)
