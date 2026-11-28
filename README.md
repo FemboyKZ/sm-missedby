@@ -28,7 +28,7 @@ Example database setup for sqlite:
 "Databases"
 {
 ...
-    "missedby" 
+    "missedby"
     {
           "driver"      "sqlite"
           "database"    "missedby-sqlite"
