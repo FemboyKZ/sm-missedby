@@ -1755,8 +1755,7 @@ public Action CmdExportZone(int client, int args)
              g_bZoneThreshDown[zoneIdx] ? 1 : 0);
 
     PrintToConsole(client, "=== Missedby Export ===");
-    PrintToConsole(client, "%s", exportStr);
-    PrintToConsole(client, "Use: sm_miss_import <string>");
+    PrintToConsole(client, "sm_miss_import \"%s\"", exportStr);
     GOKZ_PrintToChat(client, true, "{default}Zone exported to console. Open console to copy.");
     return Plugin_Handled;
 }
@@ -1774,6 +1773,8 @@ public Action CmdImportZone(int client, int args)
 
     char importStr[1024];
     GetCmdArgString(importStr, sizeof(importStr));
+    // Must be quoted in console, since ';' separates commands.
+    StripQuotes(importStr);
 
     // misszone;1;map;name;p0x;p0y;p1x;p1y;p2x;p2y;thresh_z;has_p2;thresh_down
     char parts[13][256];
