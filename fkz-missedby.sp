@@ -25,28 +25,24 @@ public Plugin myinfo =
 #define MAX_NAME_LEN         64
 #define DEFAULTS_PATH        "configs/missedby.cfg"
 
-// Source engine ground epsilon: player origin sits exactly this far above the surface.
-// threshold_z = surface_hit_z (or abs_origin_z) - GROUND_EPSILON = actual floor level.
+// Player origin and trace hits sit this far above the actual floor.
 #define GROUND_EPSILON       0.03125
 
-// Placement modes for the zone setup menu
-#define PLACE_MODE_SNAP_GRID 0    // crosshair hit rounded to the nearest whole hammer unit
-#define PLACE_MODE_SNAP      1    // nearest surface edge, or its corner if close
-#define PLACE_MODE_PRECISE   2    // exact crosshair hit point
-#define PLACE_MODE_FEET      3    // player's current foot position (GetClientAbsOrigin)
+#define PLACE_MODE_SNAP_GRID 0
+#define PLACE_MODE_SNAP      1    // nearest edge, or corner if close
+#define PLACE_MODE_PRECISE   2
+#define PLACE_MODE_FEET      3
 
-// Snap-mode tuning
-#define EDGE_PROBE_DIST      8.0      // probe ray half-length perpendicular to surface
-#define EDGE_SEARCH_DIST     512.0    // max distance along surface to search for an edge
-#define EDGE_ITERATIONS      20       // binary search steps
-#define SNAP_DIRS            16       // radial sample count for nearest-edge search
+#define EDGE_PROBE_DIST      8.0    // probe ray half-length
+#define EDGE_SEARCH_DIST     512.0
+#define EDGE_ITERATIONS      20    // binary search steps
+#define SNAP_DIRS            16
 #define EDGE_SIDE_OFFSET     0.5
 #define CORNER_SNAP_DIST     32.0
-#define NORMAL_DOT_MIN       0.95     // cos ~18 deg - surface must match this closely
+#define NORMAL_DOT_MIN       0.95    // cos ~18 deg
 
-// Workspace cross marker
-#define WS_CROSS_SIZE        8.0     // half-width of the X marker in world units
-#define WS_CROSS_LIFE        0.97    // beam life slightly under the 1s repeat interval
+#define WS_CROSS_SIZE        8.0     // half-width
+#define WS_CROSS_LIFE        0.97    // just under the 1s timer interval
 
 // ===== Zone store =====
 
@@ -59,16 +55,14 @@ float     g_fZoneThreshZ[MAX_ZONES];
 bool      g_bZoneHasP2[MAX_ZONES];
 bool      g_bZoneThreshDown[MAX_ZONES];
 bool      g_bZoneIsDefault[MAX_ZONES];
-int       g_iZoneOwner[MAX_ZONES];    // client slot owning this zone, -1 = default
+int       g_iZoneOwner[MAX_ZONES];    // -1 = default
 char      g_sZoneOwnerSteamId[MAX_ZONES][STEAMID_LEN];
 int       g_iZoneCount;
 
 // ===== Cookies =====
 Handle    g_hCookieEnable;
 
-// Per-client list of zone DB ids the player has turned off.
-// Every zone visible to a player (defaults + their own) is active unless its id
-// appears here. Keyed by id so it survives slot reindexing and map reloads.
+// Zone DB ids the client turned off; keyed by id to survive slot reindexing.
 ArrayList g_hDisabledZones[MAXPLAYERS + 1];
 
 // ===== Per-client state =====
@@ -85,9 +79,9 @@ float     g_fWsThreshZ[MAXPLAYERS + 1];
 bool      g_bWsThreshDown[MAXPLAYERS + 1];
 bool      g_bWsInProgress[MAXPLAYERS + 1];
 bool      g_bAwaitingName[MAXPLAYERS + 1];
-int       g_iPlaceMode[MAXPLAYERS + 1];    // PLACE_MODE_SNAP_GRID, _SNAP, _PRECISE, or _FEET
+int       g_iPlaceMode[MAXPLAYERS + 1];
 
-// Workspace cross markers - indices: 0=p0, 1=p1, 2=p2, 3=threshz
+// 0=p0, 1=p1, 2=p2, 3=threshz
 float     g_fWsPos3D[MAXPLAYERS + 1][4][3];
 bool      g_bWsPosSet[MAXPLAYERS + 1][4];
 Handle    g_hWsCrossTimer[MAXPLAYERS + 1];
@@ -125,7 +119,7 @@ public void OnClientCookiesCached(int client)
 {
     char val[4];
     GetClientCookie(client, g_hCookieEnable, val, sizeof(val));
-    // Enabled by default. Cookie only ever stores an explicit "0" opt-out.
+    // Default on; cookie only stores an explicit "0".
     g_bEnable[client] = !StrEqual(val, "0");
 }
 
@@ -151,7 +145,7 @@ public void OnClientPutInServer(int client)
     {
         char val[4];
         GetClientCookie(client, g_hCookieEnable, val, sizeof(val));
-        // Enabled by default. Cookie only ever stores an explicit "0" opt-out.
+        // Default on; cookie only stores an explicit "0".
         g_bEnable[client] = !StrEqual(val, "0");
     }
     else
@@ -386,7 +380,6 @@ public void DB_OnLoadDefaults(Database db, DBResultSet rs, const char[] error, a
         return;
     }
 
-    // Remove all existing defaults (owner == -1) before reloading
     RemoveDefaultZones();
 
     while (rs.FetchRow() && g_iZoneCount < MAX_ZONES)
@@ -409,7 +402,6 @@ public void DB_OnLoadDefaults(Database db, DBResultSet rs, const char[] error, a
         g_iZoneCount++;
     }
 
-    // Load zones for all currently connected players
     for (int c = 1; c <= MaxClients; c++)
     {
         if (IsClientInGame(c) && !IsFakeClient(c) && IsClientAuthorized(c))
@@ -453,7 +445,6 @@ public void DB_OnLoadPlayerZones(Database db, DBResultSet rs, const char[] error
         return;
     }
 
-    // Remove old entries for this client before re-adding
     RemoveClientZones(client);
 
     char steamId[STEAMID_LEN];
@@ -719,7 +710,6 @@ public int MenuHandler_Zones(Menu menu, MenuAction action, int client, int param
             int idx = StringToInt(info[1]);
             if (idx >= 0 && idx < g_iZoneCount)
             {
-                // Every zone is independently toggleable; on by default.
                 bool nowOff = !IsZoneDisabled(client, idx);
                 SetZoneDisabled(client, idx, nowOff);
                 GOKZ_PrintToChat(client, true, "{default}%s{purple}%s{default}: %s",
@@ -850,7 +840,6 @@ void OpenSetupMenu(int client)
     Menu menu = new Menu(MenuHandler_Setup);
     menu.SetTitle("Zone Setup\n \nAim at surface. P0/P1/P2 = XY. P2 optional.");
 
-    // Mode toggle is always first
     char modeLabel[48];
     char modeName[16];
     if (g_iPlaceMode[client] == PLACE_MODE_SNAP_GRID) strcopy(modeName, sizeof(modeName), "Grid");
@@ -974,8 +963,6 @@ bool TracePlayerSolid(const float start[3], const float end[3], float hitPt[3], 
     return ok;
 }
 
-// Trace from client's crosshair into the world.
-// Returns true and fills hitPos/hitNorm on hit.
 bool GetCrosshairHit(int client, float hitPos[3], float hitNorm[3])
 {
     float eyePos[3], eyeAng[3], aimDir[3];
@@ -991,8 +978,7 @@ bool GetCrosshairHit(int client, float hitPos[3], float hitNorm[3])
     return TracePlayerSolid(eyePos, endPos, hitPos, hitNorm);
 }
 
-// Probe whether testPos lies on a surface whose normal matches refNorm.
-// Shoots a short ray through the surface from the +normal side to the -normal side.
+// Short ray through testPos along -normal; true if it hits a surface matching refNorm.
 bool ProbeOnSurface(const float testPos[3], const float normal[3], const float refNorm[3])
 {
     float start[3], end[3];
@@ -1008,7 +994,6 @@ bool ProbeOnSurface(const float testPos[3], const float normal[3], const float r
         && GetVectorDotProduct(norm, refNorm) >= NORMAL_DOT_MIN;
 }
 
-// Build two orthogonal tangent vectors in the plane whose normal is `normal`.
 void GetSurfaceTangents(const float normal[3], float tA[3], float tB[3])
 {
     float ref[3];
@@ -1057,8 +1042,6 @@ float SurfaceExtent(const float start[3], const float normal[3], const float ste
     return lo;
 }
 
-// Search radially in SNAP_DIRS directions along the surface from hitPos.
-// Returns true with result = the nearest edge found.
 bool FindNearestEdge(const float hitPos[3], const float normal[3], float result[3], float outDir[3])
 {
     float tA[3], tB[3];
@@ -1209,7 +1192,6 @@ bool SnapToEdgeOrCorner(const float hitPos[3], const float normal[3], float resu
     return true;
 }
 
-// Resolve the final placement position for a workspace point, then apply it.
 void PlaceWorkspacePoint(int client, const char[] point)
 {
     float placePos[3];
@@ -1248,8 +1230,6 @@ void PlaceWorkspacePoint(int client, const char[] point)
         }
     }
 
-    // Compute the floor Z from this placement (used to auto-update threshold).
-    // placePos[2] is either a surface hit or abs origin - both sit GROUND_EPSILON above the floor.
     float autoThreshZ = placePos[2] - GROUND_EPSILON;
 
     if (StrEqual(point, "p0"))
@@ -1302,7 +1282,6 @@ void PlaceWorkspacePoint(int client, const char[] point)
     }
     else if (StrEqual(point, "threshz"))
     {
-        // Manual override: subtract epsilon regardless of placement mode.
         g_fWsThreshZ[client]     = autoThreshZ;
         g_fWsPos3D[client][3][0] = placePos[0];
         g_fWsPos3D[client][3][1] = placePos[1];
@@ -1338,10 +1317,7 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
     float startZ       = g_fStartOrigin[client][2];
     float endZ         = g_fEndOrigin[client][2];
 
-    // Audience = the runner plus anyone spectating them, who has the helper on.
-    // Each viewer is judged against the zones active for THAT viewer, so default
-    // zones (active for everyone unless toggled off) and a viewer's own selected
-    // custom zone all fire from a single pass.
+    // Runner and their spectators, each against their own active zones.
     for (int viewer = 1; viewer <= MaxClients; viewer++)
     {
         if (!IsClientInGame(viewer) || !g_bEnable[viewer])
@@ -1374,9 +1350,6 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
     }
 }
 
-// Whether zone z should fire for viewer.
-// Every zone visible to the viewer (defaults, plus their own custom zones) is on by default;
-// the viewer can independently toggle any of them off.
 bool IsZoneActiveFor(int viewer, int z)
 {
     if (!g_bZoneIsDefault[z] && g_iZoneOwner[z] != viewer)
@@ -1408,8 +1381,7 @@ void SetZoneDisabled(int client, int z, bool disabled)
     }
 }
 
-// Test runner's last-tick trajectory against zone z. On a hit (threshold crossed
-// and landing within 100u) fills distance + the beam endpoints and returns true.
+// True if the last tick crossed the threshold within 150u of the zone edge.
 bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
                      float &distance, float originStart[3], float originEnd[3])
 {
@@ -1434,10 +1406,7 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
     else
         t = (startZ - thresh) / (startZ - endZ);
 
-    // Two opposite hull corners at the crossing plane.
-    // For each corner take the nearest point on the zone edge,
-    // the smallest is the miss, and its corner + edge point become the beam endpoints
-    // so the drawn line is the actual miss vector (length = distance, points at the edge).
+    // Two opposite hull corners at the crossing plane; nearest corner-to-edge distance is the miss.
     float cornerA[2], cornerB[2];
     cornerA[0]  = g_fStartOrigin[client][0] + t * (g_fEndOrigin[client][0] - g_fStartOrigin[client][0]) - 16.0;
     cornerA[1]  = g_fStartOrigin[client][1] + t * (g_fEndOrigin[client][1] - g_fStartOrigin[client][1]) + 16.0;
@@ -1494,7 +1463,6 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
 
 // ===== Helpers =====
 
-// Closest point on segment a->b to point p (2D). Fills `out`, returns the distance.
 float ClosestPointOnSegment2D(float p[2], float a[2], float b[2], float out[2])
 {
     float dx     = b[0] - a[0];
@@ -1526,7 +1494,6 @@ float ClosestPointOnSegment2D(float p[2], float a[2], float b[2], float out[2])
     return SquareRoot(rx * rx + ry * ry);
 }
 
-// Returns minimum distance from point p to line segment a->b in 2D.
 float GetDistance2D(float p[2], float a[2], float b[2])
 {
     float out[2];
@@ -1560,10 +1527,7 @@ void MeasureBeam(int client, float start[3], float end[3], float life, float wid
     TE_Send(clients, 1, 0.0);
 }
 
-// A line from where the player crossed the plane to the nearest point on the zone edge they fell short of.
-// Length = miss distance, direction = which way they were off.
-// Colour ramps green (just barely) -> red (far off),
-// and vertical pillars at each end keep it readable from any angle, including top-down.
+// Pillars keep it readable from any angle, including top-down.
 void DrawMissBeam(int client, float land[3], float target[3], float distance)
 {
     float frac = distance / 100.0;
@@ -1575,10 +1539,8 @@ void DrawMissBeam(int client, float land[3], float target[3], float distance)
 
     float life = 5.0;
 
-    // Horizontal miss vector along the crossing plane.
     MeasureBeam(client, land, target, life, 0.45, r, g, b);
 
-    // Pillar at the landing point (miss color) and at the edge you needed (green).
     float landTop[3], targetTop[3];
     landTop = land;
     landTop[2] += 28.0;
@@ -1605,12 +1567,12 @@ void FlashZone(int client, int zoneIdx)
     p2[2]      = drawZ;
 
     float life = 5.0;
-    WsCrossBeams(client, p0, life, 0, 255, 0);      // green
-    WsCrossBeams(client, p1, life, 255, 255, 0);    // yellow
+    WsCrossBeams(client, p0, life, 0, 255, 0);
+    WsCrossBeams(client, p1, life, 255, 255, 0);
     MeasureBeam(client, p0, p1, life, 0.15, 180, 180, 180);
     if (g_bZoneHasP2[zoneIdx])
     {
-        WsCrossBeams(client, p2, life, 255, 0, 0);    // red
+        WsCrossBeams(client, p2, life, 255, 0, 0);
         MeasureBeam(client, p2, p1, life, 0.15, 180, 180, 180);
     }
 }
@@ -1652,7 +1614,7 @@ void WsCrossDraw(int client)
         WsCrossBeams(client, pos, WS_CROSS_LIFE, cr[i], cg[i], cb[i]);
     }
 
-    // Draw zone segment lines: p0->p1 and p2->p1 (grey, at midpoint Z of each pair)
+    // Segments drawn at the pair's midpoint Z.
     if (g_bWsPosSet[client][0] && g_bWsPosSet[client][1])
     {
         float a[3], b[3];
@@ -1698,8 +1660,7 @@ void WsCrossBeams(int client, float pos[3], float life, int r, int g, int b)
 
 // ===== Per-player zone management =====
 
-// Disabled state is tracked per client by zone DB id,
-// so slot reindexing here needs no remap - the id travels with the slot via CopyZoneSlot.
+// Disabled state is keyed by DB id, so reindexing needs no remap.
 void RemoveDefaultZones()
 {
     int write = 0;
@@ -1814,7 +1775,7 @@ public Action CmdImportZone(int client, int args)
     char importStr[1024];
     GetCmdArgString(importStr, sizeof(importStr));
 
-    // Parse: misszone;1;map;name;p0x;p0y;p1x;p1y;p2x;p2y;thresh_z;has_p2;thresh_down
+    // misszone;1;map;name;p0x;p0y;p1x;p1y;p2x;p2y;thresh_z;has_p2;thresh_down
     char parts[13][256];
     int  count = ExplodeString(importStr, ";", parts, 13, 256);
     if (count < 13 || !StrEqual(parts[0], "misszone") || !StrEqual(parts[1], "1"))
@@ -1831,7 +1792,6 @@ public Action CmdImportZone(int client, int args)
         return Plugin_Handled;
     }
 
-    // Populate workspace from parsed values and save
     g_fWsP0[client][0]      = StringToFloat(parts[4]);
     g_fWsP0[client][1]      = StringToFloat(parts[5]);
     g_fWsP1[client][0]      = StringToFloat(parts[6]);
