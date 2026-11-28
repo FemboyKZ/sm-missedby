@@ -16,7 +16,7 @@ public Plugin myinfo =
     name        = "FKZ Miss Helper",
     author      = "jvnipers",
     description = "Create and manage zones that display how much you missed a jump by.",
-    version     = "1.0.3",
+    version     = "1.0.4",
     url         = "https://github.com/FemboyKZ/sm-missedby"
 };
 
