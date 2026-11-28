@@ -16,7 +16,8 @@ public Plugin myinfo =
     url         = "https://github.com/FemboyKZ/sm-missedby"
 };
 
-#define MAX_ZONES            512
+#define MAX_ZONES_PER_PLAYER 32
+#define MAX_ZONES            (MAXPLAYERS * MAX_ZONES_PER_PLAYER + 512)
 #define STEAMID_LEN          32
 #define MAX_NAME_LEN         64
 #define DEFAULTS_PATH        "configs/missedby.cfg"
@@ -36,12 +37,15 @@ public Plugin myinfo =
 #define EDGE_SIDE_OFFSET     0.5
 #define CORNER_SNAP_DIST     32.0
 #define NORMAL_DOT_MIN       0.95    // cos ~18 deg
+#define SURFACE_PLANE_TOL    0.5     // farther = a parallel surface
 
 #define WS_CROSS_SIZE        8.0     // half-width
 #define WS_CROSS_LIFE        0.97    // just under the 1s timer interval
 
 #define HULL_HALF_WIDTH      16.0
-#define MAX_TICK_SPEED       7000.0    // above sv_maxvelocity's per-axis 3500; faster = teleport
+#define TELEPORT_SLACK       20.0    // in-air duck shifts origin 9u
+#define NAME_PROMPT_TIMEOUT  30.0
+#define MAX_COORD            16384.0
 
 // ===== Zone store =====
 
@@ -67,6 +71,7 @@ ArrayList g_hDisabledZones[MAXPLAYERS + 1];
 bool      g_bEnable[MAXPLAYERS + 1];
 bool      g_bStartAirborne[MAXPLAYERS + 1];
 float     g_fStartOrigin[MAXPLAYERS + 1][3];
+float     g_fStartSpeed[MAXPLAYERS + 1];
 float     g_fEndOrigin[MAXPLAYERS + 1][3];
 
 // Zone setup workspace
@@ -75,8 +80,9 @@ float     g_fWsP1[MAXPLAYERS + 1][2];
 float     g_fWsP2[MAXPLAYERS + 1][2];
 float     g_fWsThreshZ[MAXPLAYERS + 1];
 bool      g_bWsThreshDown[MAXPLAYERS + 1];
+bool      g_bWsThreshManual[MAXPLAYERS + 1];
 bool      g_bWsInProgress[MAXPLAYERS + 1];
-bool      g_bAwaitingName[MAXPLAYERS + 1];
+float     g_fAwaitNameUntil[MAXPLAYERS + 1];    // GetEngineTime deadline
 int       g_iPlaceMode[MAXPLAYERS + 1];
 
 // 0=p0, 1=p1, 2=p2, 3=threshz
@@ -158,19 +164,20 @@ public void OnClientPutInServer(int client)
         g_bEnable[client] = true;
     }
     delete g_hDisabledZones[client];
-    g_hDisabledZones[client] = new ArrayList();
-    g_bAwaitingName[client]  = false;
-    g_iPlaceMode[client]     = PLACE_MODE_SNAP_GRID;
-    g_bWsThreshDown[client]  = true;
-    g_hWsCrossTimer[client]  = null;
+    g_hDisabledZones[client]  = new ArrayList();
+    g_fAwaitNameUntil[client] = 0.0;
+    g_iPlaceMode[client]      = PLACE_MODE_SNAP_GRID;
+    g_hWsCrossTimer[client]   = null;
     WsReset(client);
 }
 
 void WsReset(int client)
 {
     delete g_hWsCrossTimer[client];
-    g_bWsInProgress[client] = false;
-    g_fWsThreshZ[client]    = 0.0;
+    g_bWsInProgress[client]   = false;
+    g_fWsThreshZ[client]      = 0.0;
+    g_bWsThreshManual[client] = false;
+    g_bWsThreshDown[client]   = true;
     for (int i = 0; i < 2; i++)
     {
         g_fWsP0[client][i] = 0.0;
@@ -296,9 +303,8 @@ void DB_ImportDefaults()
         return;
     }
 
-    // The cfg is the source of truth.
+    // Per map, so servers sharing a DB keep each other's defaults.
     Transaction txn = new Transaction();
-    txn.AddQuery("DELETE FROM Zones WHERE is_default = 1");
 
     if (kv.GotoFirstSubKey())
     {
@@ -309,6 +315,11 @@ void DB_ImportDefaults()
 
             char escapedMap[PLATFORM_MAX_PATH * 2 + 1];
             g_hDB.Escape(mapName, escapedMap, sizeof(escapedMap));
+
+            char deleteQuery[PLATFORM_MAX_PATH * 2 + 64];
+            FormatEx(deleteQuery, sizeof(deleteQuery),
+                     "DELETE FROM Zones WHERE is_default = 1 AND map = '%s'", escapedMap);
+            txn.AddQuery(deleteQuery);
 
             if (kv.GotoFirstSubKey())
             {
@@ -456,8 +467,8 @@ void DB_LoadPlayerZones(int client)
     FormatEx(query, sizeof(query),
              "SELECT id, name, point0_x, point0_y, point1_x, point1_y, \
 		        point2_x, point2_y, threshold_z, has_p2, thresh_down, is_default \
-		 FROM Zones WHERE map = '%s' AND steam_id = '%s' ORDER BY name ASC",
-             escapedMap, escapedSteam);
+		 FROM Zones WHERE map = '%s' AND steam_id = '%s' ORDER BY name ASC LIMIT %d",
+             escapedMap, escapedSteam, MAX_ZONES_PER_PLAYER);
 
     g_hDB.Query(DB_OnLoadPlayerZones, query, GetClientUserId(client));
 }
@@ -514,6 +525,29 @@ bool DB_SaveZone(int client, const char[] name, const float p0[2], const float p
         return false;
     }
 
+    // Reuse stored spelling: MySQL matches names case-insensitively, SQLite doesn't.
+    char saveName[MAX_NAME_LEN];
+    strcopy(saveName, sizeof(saveName), name);
+    int  owned  = 0;
+    bool exists = false;
+    for (int i = 0; i < g_iZoneCount; i++)
+    {
+        if (g_iZoneOwner[i] != client)
+            continue;
+        owned++;
+        if (StrEqual(g_sZoneName[i], name, false))
+        {
+            strcopy(saveName, sizeof(saveName), g_sZoneName[i]);
+            exists = true;
+        }
+    }
+    if (!exists && owned >= MAX_ZONES_PER_PLAYER)
+    {
+        GOKZ_PrintToChat(client, true, "{darkred}Zone limit reached ({purple}%d{darkred}). Delete one first.",
+                         MAX_ZONES_PER_PLAYER);
+        return false;
+    }
+
     char mapName[PLATFORM_MAX_PATH];
     GetMapKey(mapName, sizeof(mapName));
 
@@ -521,7 +555,7 @@ bool DB_SaveZone(int client, const char[] name, const float p0[2], const float p
     char escapedName[MAX_NAME_LEN * 2 + 1];
     char escapedSteam[STEAMID_LEN * 2 + 1];
     g_hDB.Escape(mapName, escapedMap, sizeof(escapedMap));
-    g_hDB.Escape(name, escapedName, sizeof(escapedName));
+    g_hDB.Escape(saveName, escapedName, sizeof(escapedName));
     g_hDB.Escape(steamId, escapedSteam, sizeof(escapedSteam));
 
     int  hasP2Num    = hasP2 ? 1 : 0;
@@ -621,17 +655,19 @@ public Action CmdMissedBy(int client, int args)
 
 public Action CmdSayListener(int client, const char[] command, int argc)
 {
-    if (!g_bAwaitingName[client])
+    if (GetEngineTime() >= g_fAwaitNameUntil[client])
         return Plugin_Continue;
 
     char raw[256], text[MAX_NAME_LEN];
     GetCmdArgString(raw, sizeof(raw));
     StripQuotes(raw);
+    // MySQL ignores trailing spaces.
+    TrimString(raw);
     strcopy(text, sizeof(text), raw);
 
     if (StrEqual(text, "cancel", false))
     {
-        g_bAwaitingName[client] = false;
+        g_fAwaitNameUntil[client] = 0.0;
         GOKZ_PrintToChat(client, true, "{default}Save cancelled.");
         OpenSetupMenu(client);
         return Plugin_Stop;
@@ -643,11 +679,17 @@ public Action CmdSayListener(int client, const char[] command, int argc)
         return Plugin_Stop;
     }
 
-    g_bAwaitingName[client] = false;
+    g_fAwaitNameUntil[client] = 0.0;
     DB_SaveZone(client, text, g_fWsP0[client], g_fWsP1[client], g_fWsP2[client], g_fWsThreshZ[client],
                 g_bWsPosSet[client][2], g_bWsThreshDown[client], DB_OnSaveWorkspace);
 
     return Plugin_Stop;
+}
+
+// Also rejects NaN.
+bool IsValidCoord(float v)
+{
+    return FloatAbs(v) <= MAX_COORD;
 }
 
 // ';' and '"' break export strings.
@@ -801,7 +843,6 @@ void OpenDeleteListMenu(int client)
     }
     if (!any)
         menu.AddItem("", "No custom zones to delete", ITEMDRAW_DISABLED);
-
     menu.Display(client, MENU_TIME_FOREVER);
 }
 
@@ -861,7 +902,14 @@ public int MenuHandler_DeleteConfirm(Menu menu, MenuAction action, int client, i
         {
             int idx = FindZoneById(StringToInt(info[1]));
             if (IsOwnCustomZone(client, idx))
+            {
                 DB_DeleteZone(client, idx);
+            }
+            else
+            {
+                GOKZ_PrintToChat(client, true, "{darkred}Zone no longer exists.");
+                OpenZonesMenu(client);
+            }
         }
         else
         {
@@ -916,7 +964,8 @@ void OpenSetupMenu(int client)
     if (g_bWsPosSet[client][2])
         menu.AddItem("p2clear", "  Clear Point 2");
 
-    FormatEx(label, sizeof(label), "Set Crossing Z  (%.5f)", g_fWsThreshZ[client]);
+    FormatEx(label, sizeof(label), "Set Crossing Z  (%.5f%s)", g_fWsThreshZ[client],
+             g_bWsThreshManual[client] ? ", manual" : "");
     menu.AddItem("threshz", label);
 
     FormatEx(label, sizeof(label), "Direction: %s",
@@ -958,8 +1007,10 @@ public int MenuHandler_Setup(Menu menu, MenuAction action, int client, int param
             }
             else
             {
-                g_bAwaitingName[client] = true;
-                GOKZ_PrintToChat(client, true, "{default}Type zone name in chat, or {purple}cancel{default}:");
+                g_fAwaitNameUntil[client] = GetEngineTime() + NAME_PROMPT_TIMEOUT;
+                GOKZ_PrintToChat(client, true,
+                                 "{default}Type zone name in chat within %.0fs, or {purple}cancel{default}:",
+                                 NAME_PROMPT_TIMEOUT);
             }
         }
         else if (StrEqual(info, "p2clear"))
@@ -986,11 +1037,6 @@ public int MenuHandler_Setup(Menu menu, MenuAction action, int client, int param
             // p0, p1, p2, threshz
             PlaceWorkspacePoint(client, info);
         }
-    }
-    else if (action == MenuAction_Cancel)
-    {
-        if (param2 == MenuCancel_ExitBack)
-            OpenMainMenu(client);
     }
     else if (action == MenuAction_End)
     {
@@ -1043,8 +1089,12 @@ bool ProbeOnSurface(const float testPos[3], const float normal[3], const float r
     end[2]   = testPos[2] - normal[2] * EDGE_PROBE_DIST;
 
     float hitPt[3], norm[3];
-    return TracePlayerSolid(start, end, hitPt, norm)
-        && GetVectorDotProduct(norm, refNorm) >= NORMAL_DOT_MIN;
+    if (!TracePlayerSolid(start, end, hitPt, norm) || GetVectorDotProduct(norm, refNorm) < NORMAL_DOT_MIN)
+        return false;
+
+    float offset[3];
+    SubtractVectors(hitPt, testPos, offset);
+    return FloatAbs(GetVectorDotProduct(offset, normal)) <= SURFACE_PLANE_TOL;
 }
 
 void GetSurfaceTangents(const float normal[3], float tA[3], float tB[3])
@@ -1295,11 +1345,6 @@ void PlaceWorkspacePoint(int client, const char[] point)
         g_bWsPosSet[client][0]   = true;
         g_bWsInProgress[client]  = true;
         GOKZ_PrintToChat(client, true, "{default}P0: [{purple}%.3f, %.3f{default}]", placePos[0], placePos[1]);
-        g_fWsThreshZ[client]     = autoThreshZ;
-        g_fWsPos3D[client][3][0] = placePos[0];
-        g_fWsPos3D[client][3][1] = placePos[1];
-        g_fWsPos3D[client][3][2] = autoThreshZ;
-        g_bWsPosSet[client][3]   = true;
     }
     else if (StrEqual(point, "p1"))
     {
@@ -1311,11 +1356,6 @@ void PlaceWorkspacePoint(int client, const char[] point)
         g_bWsPosSet[client][1]   = true;
         g_bWsInProgress[client]  = true;
         GOKZ_PrintToChat(client, true, "{default}P1: [{purple}%.3f, %.3f{default}]", placePos[0], placePos[1]);
-        g_fWsThreshZ[client]     = autoThreshZ;
-        g_fWsPos3D[client][3][0] = placePos[0];
-        g_fWsPos3D[client][3][1] = placePos[1];
-        g_fWsPos3D[client][3][2] = autoThreshZ;
-        g_bWsPosSet[client][3]   = true;
     }
     else if (StrEqual(point, "p2"))
     {
@@ -1327,21 +1367,22 @@ void PlaceWorkspacePoint(int client, const char[] point)
         g_bWsPosSet[client][2]   = true;
         g_bWsInProgress[client]  = true;
         GOKZ_PrintToChat(client, true, "{default}P2: [{purple}%.3f, %.3f{default}]", placePos[0], placePos[1]);
-        g_fWsThreshZ[client]     = autoThreshZ;
-        g_fWsPos3D[client][3][0] = placePos[0];
-        g_fWsPos3D[client][3][1] = placePos[1];
-        g_fWsPos3D[client][3][2] = autoThreshZ;
-        g_bWsPosSet[client][3]   = true;
     }
     else if (StrEqual(point, "threshz"))
+    {
+        g_bWsThreshManual[client] = true;
+        g_bWsInProgress[client]   = true;
+        GOKZ_PrintToChat(client, true, "{default}Crossing Z override: {purple}%.5f", autoThreshZ);
+    }
+
+    // Points seed Z until it's set manually.
+    if (StrEqual(point, "threshz") || !g_bWsThreshManual[client])
     {
         g_fWsThreshZ[client]     = autoThreshZ;
         g_fWsPos3D[client][3][0] = placePos[0];
         g_fWsPos3D[client][3][1] = placePos[1];
         g_fWsPos3D[client][3][2] = autoThreshZ;
         g_bWsPosSet[client][3]   = true;
-        g_bWsInProgress[client]  = true;
-        GOKZ_PrintToChat(client, true, "{default}Crossing Z override: {purple}%.5f", autoThreshZ);
     }
     WsCrossStart(client);
     OpenSetupMenu(client);
@@ -1357,7 +1398,10 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
                             && GetEntityMoveType(client) == MOVETYPE_WALK
                             && !(GetEntityFlags(client) & FL_ONGROUND);
     if (g_bStartAirborne[client])
+    {
         GetClientAbsOrigin(client, g_fStartOrigin[client]);
+        g_fStartSpeed[client] = GetAbsSpeed(client);
+    }
     return Plugin_Continue;
 }
 
@@ -1370,7 +1414,13 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
 
     GetClientAbsOrigin(client, g_fEndOrigin[client]);
 
-    if (GetVectorDistance(g_fStartOrigin[client], g_fEndOrigin[client]) > MAX_TICK_SPEED * GetTickInterval())
+    // Farther than velocity allows = teleport.
+    float baseVel[3];
+    GetEntPropVector(client, Prop_Data, "m_vecBaseVelocity", baseVel);
+    float endSpeed = GetAbsSpeed(client);
+    float maxSpeed = g_fStartSpeed[client] > endSpeed ? g_fStartSpeed[client] : endSpeed;
+    float maxDist  = (maxSpeed + GetVectorLength(baseVel)) * GetTickInterval() + TELEPORT_SLACK;
+    if (GetVectorDistance(g_fStartOrigin[client], g_fEndOrigin[client]) > maxDist)
         return;
 
     float startZ = g_fStartOrigin[client][2];
@@ -1379,7 +1429,7 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
     // Runner and their spectators, each against their own active zones.
     for (int viewer = 1; viewer <= MaxClients; viewer++)
     {
-        if (!IsClientInGame(viewer) || !g_bEnable[viewer])
+        if (!IsClientInGame(viewer) || IsFakeClient(viewer) || !g_bEnable[viewer])
             continue;
         if (viewer != client && GetObserverTarget(viewer) != client)
             continue;
@@ -1407,6 +1457,13 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
             DrawMissBeam(viewer, originStart, originEnd, distance);
         }
     }
+}
+
+float GetAbsSpeed(int client)
+{
+    float vel[3];
+    GetEntPropVector(client, Prop_Data, "m_vecAbsVelocity", vel);
+    return GetVectorLength(vel);
 }
 
 // Menus store DB ids; slot indices shift while a menu is open.
@@ -1838,8 +1895,11 @@ public Action CmdExportZone(int client, int args)
     int zoneIdx = -1;
     if (args >= 1)
     {
+        // Names can contain spaces.
         char searchName[MAX_NAME_LEN];
-        GetCmdArg(1, searchName, sizeof(searchName));
+        GetCmdArgString(searchName, sizeof(searchName));
+        StripQuotes(searchName);
+        TrimString(searchName);
         for (int i = 0; i < g_iZoneCount; i++)
         {
             if ((g_iZoneOwner[i] == -1 || g_iZoneOwner[i] == client)
@@ -1919,6 +1979,7 @@ public Action CmdImportZone(int client, int args)
 
     char name[MAX_NAME_LEN];
     strcopy(name, sizeof(name), parts[3]);
+    TrimString(name);
     if (!IsValidZoneName(name))
     {
         GOKZ_PrintToChat(client, true, "{darkred}Invalid zone name.");
@@ -1926,14 +1987,22 @@ public Action CmdImportZone(int client, int args)
     }
 
     float p0[2], p1[2], p2[2];
-    p0[0] = StringToFloat(parts[4]);
-    p0[1] = StringToFloat(parts[5]);
-    p1[0] = StringToFloat(parts[6]);
-    p1[1] = StringToFloat(parts[7]);
-    p2[0] = StringToFloat(parts[8]);
-    p2[1] = StringToFloat(parts[9]);
+    p0[0]         = StringToFloat(parts[4]);
+    p0[1]         = StringToFloat(parts[5]);
+    p1[0]         = StringToFloat(parts[6]);
+    p1[1]         = StringToFloat(parts[7]);
+    p2[0]         = StringToFloat(parts[8]);
+    p2[1]         = StringToFloat(parts[9]);
+    float threshZ = StringToFloat(parts[10]);
 
-    if (DB_SaveZone(client, name, p0, p1, p2, StringToFloat(parts[10]),
+    if (!IsValidCoord(p0[0]) || !IsValidCoord(p0[1]) || !IsValidCoord(p1[0]) || !IsValidCoord(p1[1])
+        || !IsValidCoord(p2[0]) || !IsValidCoord(p2[1]) || !IsValidCoord(threshZ))
+    {
+        GOKZ_PrintToChat(client, true, "{darkred}Invalid coordinates in import string.");
+        return Plugin_Handled;
+    }
+
+    if (DB_SaveZone(client, name, p0, p1, p2, threshZ,
                     StringToInt(parts[11]) != 0, StringToInt(parts[12]) != 0, DB_OnSaveImport))
         GOKZ_PrintToChat(client, true, "{default}Importing zone {purple}%s{default}...", name);
     return Plugin_Handled;
