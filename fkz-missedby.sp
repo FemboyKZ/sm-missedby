@@ -40,6 +40,7 @@ public Plugin myinfo =
 #define WS_CROSS_SIZE        8.0     // half-width
 #define WS_CROSS_LIFE        0.97    // just under the 1s timer interval
 
+#define HULL_HALF_WIDTH      16.0
 #define MAX_TICK_SPEED       7000.0    // above sv_maxvelocity's per-axis 3500; faster = teleport
 
 // ===== Zone store =====
@@ -1477,28 +1478,24 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
     else
         t = (startZ - thresh) / (startZ - endZ);
 
-    // All four hull corners at the crossing plane; nearest corner-to-edge distance is the miss.
-    float centerX = g_fStartOrigin[client][0] + t * (g_fEndOrigin[client][0] - g_fStartOrigin[client][0]);
-    float centerY = g_fStartOrigin[client][1] + t * (g_fEndOrigin[client][1] - g_fStartOrigin[client][1]);
+    // Hull square at the crossing plane; its distance to the nearest zone edge is the miss.
+    float center[2];
+    center[0]   = g_fStartOrigin[client][0] + t * (g_fEndOrigin[client][0] - g_fStartOrigin[client][0]);
+    center[1]   = g_fStartOrigin[client][1] + t * (g_fEndOrigin[client][1] - g_fStartOrigin[client][1]);
 
-    float bestD   = 999999.0;
-    float bestCorner[2], bestTarget[2], corner[2];
+    float bestD = 999999.0;
+    float bestHull[2], bestTarget[2];
 
-    for (int c = 0; c < 4; c++)
-    {
-        corner[0] = centerX + ((c & 1) ? 16.0 : -16.0);
-        corner[1] = centerY + ((c & 2) ? 16.0 : -16.0);
-        ConsiderMiss(corner, g_fZoneP0[z], g_fZoneP1[z], bestD, bestCorner, bestTarget);
-        if (g_bZoneHasP2[z])
-            ConsiderMiss(corner, g_fZoneP2[z], g_fZoneP1[z], bestD, bestCorner, bestTarget);
-    }
+    ConsiderSegment(center, g_fZoneP0[z], g_fZoneP1[z], bestD, bestHull, bestTarget);
+    if (g_bZoneHasP2[z])
+        ConsiderSegment(center, g_fZoneP2[z], g_fZoneP1[z], bestD, bestHull, bestTarget);
 
     if (bestD > 150.0)
         return false;
 
     distance       = bestD;
-    originStart[0] = bestCorner[0];
-    originStart[1] = bestCorner[1];
+    originStart[0] = bestHull[0];
+    originStart[1] = bestHull[1];
     originStart[2] = g_fZoneThreshZ[z];
     originEnd[0]   = bestTarget[0];
     originEnd[1]   = bestTarget[1];
@@ -1508,17 +1505,91 @@ bool ComputeZoneMiss(int client, int z, float startZ, float endZ,
 
 // ===== Helpers =====
 
-void ConsiderMiss(const float corner[2], const float a[2], const float b[2],
-                  float &bestD, float bestCorner[2], float bestTarget[2])
+// Square-to-segment distance: 0 if they overlap, else min of corners-to-segment and endpoints-to-square.
+void ConsiderSegment(const float center[2], const float a[2], const float b[2],
+                     float &bestD, float bestHull[2], float bestTarget[2])
 {
-    float cp[2];
-    float d = ClosestPointOnSegment2D(corner, a, b, cp);
+    float hit[2];
+    if (SegmentHitsHull(center, a, b, hit))
+    {
+        ConsiderPair(hit, hit, bestD, bestHull, bestTarget);
+        return;
+    }
+
+    float corner[2], cp[2];
+    for (int c = 0; c < 4; c++)
+    {
+        corner[0] = center[0] + ((c & 1) ? HULL_HALF_WIDTH : -HULL_HALF_WIDTH);
+        corner[1] = center[1] + ((c & 2) ? HULL_HALF_WIDTH : -HULL_HALF_WIDTH);
+        ClosestPointOnSegment2D(corner, a, b, cp);
+        ConsiderPair(corner, cp, bestD, bestHull, bestTarget);
+    }
+
+    ConsiderEndpoint(center, a, bestD, bestHull, bestTarget);
+    ConsiderEndpoint(center, b, bestD, bestHull, bestTarget);
+}
+
+void ConsiderEndpoint(const float center[2], const float p[2],
+                      float &bestD, float bestHull[2], float bestTarget[2])
+{
+    float hullPt[2];
+    for (int i = 0; i < 2; i++)
+    {
+        float lo  = center[i] - HULL_HALF_WIDTH;
+        float hi  = center[i] + HULL_HALF_WIDTH;
+        hullPt[i] = p[i] < lo ? lo : (p[i] > hi ? hi : p[i]);
+    }
+    ConsiderPair(hullPt, p, bestD, bestHull, bestTarget);
+}
+
+void ConsiderPair(const float hullPt[2], const float target[2],
+                  float &bestD, float bestHull[2], float bestTarget[2])
+{
+    float dx = target[0] - hullPt[0];
+    float dy = target[1] - hullPt[1];
+    float d  = SquareRoot(dx * dx + dy * dy);
     if (d < bestD)
     {
         bestD      = d;
-        bestCorner = corner;
-        bestTarget = cp;
+        bestHull   = hullPt;
+        bestTarget = target;
     }
+}
+
+// Liang-Barsky clip; hit is where the segment enters the square.
+bool SegmentHitsHull(const float center[2], const float a[2], const float b[2], float hit[2])
+{
+    float t0 = 0.0, t1 = 1.0;
+    for (int i = 0; i < 2; i++)
+    {
+        float d  = b[i] - a[i];
+        float lo = center[i] - HULL_HALF_WIDTH - a[i];
+        float hi = center[i] + HULL_HALF_WIDTH - a[i];
+        if (d == 0.0)
+        {
+            if (lo > 0.0 || hi < 0.0)
+                return false;
+            continue;
+        }
+
+        float ta = lo / d, tb = hi / d;
+        if (ta > tb)
+        {
+            float tmp = ta;
+            ta        = tb;
+            tb        = tmp;
+        }
+        if (ta > t0)
+            t0 = ta;
+        if (tb < t1)
+            t1 = tb;
+        if (t0 > t1)
+            return false;
+    }
+
+    hit[0] = a[0] + t0 * (b[0] - a[0]);
+    hit[1] = a[1] + t0 * (b[1] - a[1]);
+    return true;
 }
 
 float ClosestPointOnSegment2D(const float p[2], const float a[2], const float b[2], float out[2])
